@@ -1,0 +1,10 @@
+7:38:1:ZL010.magic_number:magic number 0x01020304; consider using a named constant
+8:62:1:ZL010.magic_number:magic number 0x03; consider using a named constant
+8:68:1:ZL010.magic_number:magic number 0x04; consider using a named constant
+13:38:1:ZL010.magic_number:magic number 42; consider using a named constant
+15:38:1:ZL010.magic_number:magic number 42; consider using a named constant
+20:36:1:ZL010.magic_number:magic number 7; consider using a named constant
+22:38:1:ZL010.magic_number:magic number 7; consider using a named constant
+27:24:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+37:40:1:ZL010.magic_number:magic number 15; consider using a named constant
+39:85:1:ZL010.magic_number:magic number 13; consider using a named constant

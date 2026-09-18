@@ -1,0 +1,21 @@
+111:33:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+17:7:1:ZL201.type_pascalcase:type 'http2' should use PascalCase
+308:101:2:ZL300.max_line_length:line exceeds 100 characters (107)
+283:1:2:ZL301.max_function_lines:function exceeds 80 lines (131)
+331:55:2:ZL303.max_nesting:nesting depth exceeds 4 (6)
+195:13:1:ZL009.var_should_be_const:variable 'it' is never reassigned; consider using 'const'
+260:13:1:ZL009.var_should_be_const:variable 'slot' is never reassigned; consider using 'const'
+367:25:1:ZL009.var_should_be_const:variable 'ping_data' is never reassigned; consider using 'const'
+56:24:1:ZL010.magic_number:magic number 5; consider using a named constant
+66:32:1:ZL010.magic_number:magic number 5; consider using a named constant
+67:63:1:ZL010.magic_number:magic number 5; consider using a named constant
+253:58:1:ZL010.magic_number:magic number 13; consider using a named constant
+18:5:1:ZL011.missing_doc_comment:public declaration 'frame' is missing documentation
+36:5:1:ZL011.missing_doc_comment:public declaration 'deinit' is missing documentation
+92:1:1:ZL011.missing_doc_comment:public declaration 'ClientMux' is missing documentation
+115:5:1:ZL011.missing_doc_comment:public declaration 'init' is missing documentation
+146:5:1:ZL011.missing_doc_comment:public declaration 'deinit' is missing documentation
+14:29:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+18:31:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+156:17:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+140:34:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer

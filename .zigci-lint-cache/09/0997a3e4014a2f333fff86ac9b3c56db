@@ -1,0 +1,6 @@
+3:1:1:ZL011.missing_doc_comment:public declaration 'HelloRequest' is missing documentation
+6:5:1:ZL011.missing_doc_comment:public declaration 'encode' is missing documentation
+10:5:1:ZL011.missing_doc_comment:public declaration 'decode' is missing documentation
+22:1:1:ZL011.missing_doc_comment:public declaration 'HelloResponse' is missing documentation
+25:5:1:ZL011.missing_doc_comment:public declaration 'encode' is missing documentation
+29:5:1:ZL011.missing_doc_comment:public declaration 'decode' is missing documentation

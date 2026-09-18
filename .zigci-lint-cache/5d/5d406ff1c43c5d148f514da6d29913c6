@@ -1,0 +1,7 @@
+3:1:1:ZL011.missing_doc_comment:public declaration 'StreamError' is missing documentation
+8:1:1:ZL011.missing_doc_comment:public declaration 'StreamingMessage' is missing documentation
+13:1:1:ZL011.missing_doc_comment:public declaration 'MessageStream' is missing documentation
+18:5:1:ZL011.missing_doc_comment:public declaration 'init' is missing documentation
+26:5:1:ZL011.missing_doc_comment:public declaration 'deinit' is missing documentation
+33:5:1:ZL011.missing_doc_comment:public declaration 'push' is missing documentation
+45:5:1:ZL011.missing_doc_comment:public declaration 'pop' is missing documentation

@@ -1,0 +1,42 @@
+86:67:2:ZL002.no_unreachable:use of 'unreachable' may hide bugs
+177:80:2:ZL002.no_unreachable:use of 'unreachable' may hide bugs
+223:84:2:ZL002.no_unreachable:use of 'unreachable' may hide bugs
+86:61:2:ZL004.no_catch_unreachable:catch unreachable suppresses error handling
+177:74:2:ZL004.no_catch_unreachable:catch unreachable suppresses error handling
+223:78:2:ZL004.no_catch_unreachable:catch unreachable suppresses error handling
+260:32:1:ZL103.no_c_allocator:c_allocator bypasses Zig's memory safety; prefer std.heap.GeneralPurposeAllocator
+33:7:1:ZL203.const_snakecase:constant 'STREAM_PREFIX' should use snake_case (or PascalCase for types)
+58:101:2:ZL300.max_line_length:line exceeds 100 characters (109)
+109:101:2:ZL300.max_line_length:line exceeds 100 characters (116)
+151:101:2:ZL300.max_line_length:line exceeds 100 characters (113)
+274:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+276:101:2:ZL300.max_line_length:line exceeds 100 characters (108)
+62:13:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+64:17:1:ZL009.var_should_be_const:variable 'buf' is never reassigned; consider using 'const'
+83:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+85:13:1:ZL009.var_should_be_const:variable 'buf' is never reassigned; consider using 'const'
+100:9:1:ZL009.var_should_be_const:variable 'prng' is never reassigned; consider using 'const'
+140:9:1:ZL009.var_should_be_const:variable 'frames' is never reassigned; consider using 'const'
+171:9:1:ZL009.var_should_be_const:variable 'client' is never reassigned; consider using 'const'
+174:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+176:13:1:ZL009.var_should_be_const:variable 'buf' is never reassigned; consider using 'const'
+188:9:1:ZL009.var_should_be_const:variable 'args_list' is never reassigned; consider using 'const'
+189:9:1:ZL009.var_should_be_const:variable 'threads' is never reassigned; consider using 'const'
+220:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+222:13:1:ZL009.var_should_be_const:variable 'buf' is never reassigned; consider using 'const'
+237:9:1:ZL009.var_should_be_const:variable 'args_list' is never reassigned; consider using 'const'
+238:9:1:ZL009.var_should_be_const:variable 'threads' is never reassigned; consider using 'const'
+84:16:1:ZL010.magic_number:magic number 5; consider using a named constant
+100:44:1:ZL010.magic_number:magic number 0xC0FFEE; consider using a named constant
+148:29:1:ZL010.magic_number:magic number 3; consider using a named constant
+175:16:1:ZL010.magic_number:magic number 4; consider using a named constant
+203:86:1:ZL010.magic_number:magic number 4; consider using a named constant
+255:1:1:ZL011.missing_doc_comment:public declaration 'main' is missing documentation
+25:29:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+224:40:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+276:54:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+193:26:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer
+242:26:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer
+278:24:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer
+200:9:1:ZL604.expensive_operation:'std.log.' in loop may impact performance
+249:9:1:ZL604.expensive_operation:'std.log.' in loop may impact performance

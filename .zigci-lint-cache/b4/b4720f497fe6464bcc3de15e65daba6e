@@ -1,0 +1,16 @@
+113:32:1:ZL103.no_c_allocator:c_allocator bypasses Zig's memory safety; prefer std.heap.GeneralPurposeAllocator
+19:7:1:ZL201.type_pascalcase:type 'http2' should use PascalCase
+131:101:2:ZL300.max_line_length:line exceeds 100 characters (101)
+101:57:2:ZL303.max_nesting:nesting depth exceeds 4 (5)
+53:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+87:9:1:ZL009.var_should_be_const:variable 'trans' is never reassigned; consider using 'const'
+92:9:1:ZL009.var_should_be_const:variable 'iter' is never reassigned; consider using 'const'
+71:64:1:ZL010.magic_number:magic number 10; consider using a named constant
+93:19:1:ZL010.magic_number:magic number 20; consider using a named constant
+20:5:1:ZL011.missing_doc_comment:public declaration 'frame' is missing documentation
+112:1:1:ZL011.missing_doc_comment:public declaration 'main' is missing documentation
+141:23:2:ZL500.os_specific_code:Windows-specific code 'HANDLE' may cause portability issues; consider adding OS detection guards
+20:31:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+90:44:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+121:54:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+123:24:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer

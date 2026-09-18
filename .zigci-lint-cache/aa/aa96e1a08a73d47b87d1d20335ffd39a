@@ -1,0 +1,16 @@
+39:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+144:9:1:ZL009.var_should_be_const:variable 'meta' is never reassigned; consider using 'const'
+43:37:1:ZL010.magic_number:magic number 0x83; consider using a named constant
+48:37:1:ZL010.magic_number:magic number 0x86; consider using a named constant
+55:37:1:ZL010.magic_number:magic number 0x44; consider using a named constant
+69:37:1:ZL010.magic_number:magic number 0x41; consider using a named constant
+82:37:1:ZL010.magic_number:magic number 0x5f; consider using a named constant
+133:36:1:ZL010.magic_number:magic number 0x88; consider using a named constant
+160:37:1:ZL010.magic_number:magic number 13; consider using a named constant
+160:72:1:ZL010.magic_number:magic number 13; consider using a named constant
+167:37:1:ZL010.magic_number:magic number 0x83; consider using a named constant
+33:25:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+127:9:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+150:9:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+174:9:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+180:9:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path

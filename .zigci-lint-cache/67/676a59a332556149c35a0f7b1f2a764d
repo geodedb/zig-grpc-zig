@@ -1,0 +1,22 @@
+19:43:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+42:30:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+52:30:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+62:30:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+12:101:2:ZL300.max_line_length:line exceeds 100 characters (105)
+19:13:1:ZL009.var_should_be_const:variable 'ft' is never reassigned; consider using 'const'
+29:13:1:ZL009.var_should_be_const:variable 'freq' is never reassigned; consider using 'const'
+30:13:1:ZL009.var_should_be_const:variable 'counter' is never reassigned; consider using 'const'
+42:9:1:ZL009.var_should_be_const:variable 'ts' is never reassigned; consider using 'const'
+52:9:1:ZL009.var_should_be_const:variable 'ts' is never reassigned; consider using 'const'
+62:9:1:ZL009.var_should_be_const:variable 'ts' is never reassigned; consider using 'const'
+64:42:1:ZL010.magic_number:magic number 1_000_000_000; consider using a named constant
+19:17:2:ZL500.os_specific_code:Windows-specific code 'std.os.windows' may cause portability issues; consider adding OS detection guards
+42:13:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+43:9:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+43:29:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+52:13:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+53:9:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+53:29:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+62:13:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+63:9:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+63:29:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions

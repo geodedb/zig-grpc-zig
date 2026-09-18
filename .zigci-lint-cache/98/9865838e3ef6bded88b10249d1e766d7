@@ -1,0 +1,17 @@
+61:101:2:ZL300.max_line_length:line exceeds 100 characters (106)
+90:101:2:ZL300.max_line_length:line exceeds 100 characters (118)
+88:43:2:ZL303.max_nesting:nesting depth exceeds 4 (6)
+36:21:1:ZL009.var_should_be_const:variable 'dest_len' is never reassigned; consider using 'const'
+73:21:1:ZL009.var_should_be_const:variable 'decompressed_size' is never reassigned; consider using 'const'
+78:21:1:ZL009.var_should_be_const:variable 'attempts' is never reassigned; consider using 'const'
+80:25:1:ZL009.var_should_be_const:variable 'dest_len' is never reassigned; consider using 'const'
+73:59:1:ZL010.magic_number:magic number 4; consider using a named constant
+79:35:1:ZL010.magic_number:magic number 5; consider using a named constant
+6:1:1:ZL011.missing_doc_comment:public declaration 'CompressionError' is missing documentation
+12:1:1:ZL011.missing_doc_comment:public declaration 'Compression' is missing documentation
+13:5:1:ZL011.missing_doc_comment:public declaration 'Algorithm' is missing documentation
+21:5:1:ZL011.missing_doc_comment:public declaration 'init' is missing documentation
+25:5:1:ZL011.missing_doc_comment:public declaration 'compress' is missing documentation
+66:5:1:ZL011.missing_doc_comment:public declaration 'decompress' is missing documentation
+2:11:1:ZL502.platform_syscalls:low-level system call '@cImport' may not be portable; prefer std library abstractions
+95:62:1:ZL603.missing_defer_cleanup:resource '.alloc(' may not be properly cleaned up; consider using defer

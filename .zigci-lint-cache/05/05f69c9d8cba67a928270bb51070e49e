@@ -1,0 +1,11 @@
+8:101:2:ZL300.max_line_length:line exceeds 100 characters (108)
+109:101:2:ZL300.max_line_length:line exceeds 100 characters (119)
+184:101:2:ZL300.max_line_length:line exceeds 100 characters (132)
+136:9:2:ZL301.max_function_lines:function exceeds 80 lines (104)
+107:13:1:ZL009.var_should_be_const:variable 'mac' is never reassigned; consider using 'const'
+182:13:1:ZL009.var_should_be_const:variable 'expected_mac' is never reassigned; consider using 'const'
+193:13:1:ZL009.var_should_be_const:variable 'provided_arr' is never reassigned; consider using 'const'
+27:1:1:ZL011.missing_doc_comment:public declaration 'AuthError' is missing documentation
+54:1:1:ZL011.missing_doc_comment:public declaration 'Auth' is missing documentation
+58:5:1:ZL011.missing_doc_comment:public declaration 'init' is missing documentation
+19:24:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path

@@ -1,0 +1,40 @@
+48:8:1:ZL200.fn_camelcase:function 'elapsed_ms' should use camelCase
+75:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+164:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+165:101:2:ZL300.max_line_length:line exceeds 100 characters (137)
+173:101:2:ZL300.max_line_length:line exceeds 100 characters (101)
+209:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+218:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+223:101:2:ZL300.max_line_length:line exceeds 100 characters (109)
+278:101:2:ZL300.max_line_length:line exceeds 100 characters (151)
+347:101:2:ZL300.max_line_length:line exceeds 100 characters (107)
+354:101:2:ZL300.max_line_length:line exceeds 100 characters (125)
+234:33:2:ZL303.max_nesting:nesting depth exceeds 4 (8)
+75:13:1:ZL009.var_should_be_const:variable 'client' is never reassigned; consider using 'const'
+114:13:1:ZL009.var_should_be_const:variable 'prng' is never reassigned; consider using 'const'
+139:9:1:ZL009.var_should_be_const:variable 'sum' is never reassigned; consider using 'const'
+167:9:1:ZL009.var_should_be_const:variable 'all_latencies' is never reassigned; consider using 'const'
+173:9:1:ZL009.var_should_be_const:variable 'workers' is never reassigned; consider using 'const'
+190:9:1:ZL009.var_should_be_const:variable 'threads' is never reassigned; consider using 'const'
+197:9:1:ZL009.var_should_be_const:variable 'total_successful' is never reassigned; consider using 'const'
+198:9:1:ZL009.var_should_be_const:variable 'total_failed' is never reassigned; consider using 'const'
+282:9:1:ZL009.var_should_be_const:variable 'args_iter' is never reassigned; consider using 'const'
+359:9:1:ZL009.var_should_be_const:variable 'gpa' is never reassigned; consider using 'const'
+294:62:1:ZL010.magic_number:magic number 10; consider using a named constant
+298:70:1:ZL010.magic_number:magic number 10; consider using a named constant
+302:76:1:ZL010.magic_number:magic number 10; consider using a named constant
+306:76:1:ZL010.magic_number:magic number 10; consider using a named constant
+276:1:1:ZL011.missing_doc_comment:public declaration 'Format' is missing documentation
+352:1:1:ZL011.missing_doc_comment:public declaration 'benchmarkHandler' is missing documentation
+358:1:1:ZL011.missing_doc_comment:public declaration 'main' is missing documentation
+258:47:2:ZL500.os_specific_code:Windows-specific code ':\' may cause portability issues; consider adding OS detection guards
+266:43:2:ZL500.os_specific_code:Windows-specific code ':\' may cause portability issues; consider adding OS detection guards
+340:29:2:ZL500.os_specific_code:Windows-specific code ':\' may cause portability issues; consider adding OS detection guards
+372:35:2:ZL500.os_specific_code:Windows-specific code ':\' may cause portability issues; consider adding OS detection guards
+88:29:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+100:42:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+328:13:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+113:43:1:ZL603.missing_defer_cleanup:resource '.alloc(' may not be properly cleaned up; consider using defer
+193:42:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer
+101:17:1:ZL604.expensive_operation:'std.log.' in loop may impact performance
+165:5:1:ZL604.expensive_operation:'std.log.' in loop may impact performance

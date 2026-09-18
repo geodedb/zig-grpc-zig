@@ -1,0 +1,18 @@
+121:34:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+139:34:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+57:101:2:ZL300.max_line_length:line exceeds 100 characters (111)
+90:9:1:ZL009.var_should_be_const:variable 'allocator' is never reassigned; consider using 'const'
+121:9:1:ZL009.var_should_be_const:variable 't' is never reassigned; consider using 'const'
+139:9:1:ZL009.var_should_be_const:variable 't' is never reassigned; consider using 'const'
+51:38:1:ZL010.magic_number:magic number 16384; consider using a named constant
+95:37:1:ZL010.magic_number:magic number 17; consider using a named constant
+99:59:1:ZL010.magic_number:magic number 9; consider using a named constant
+102:37:1:ZL010.magic_number:magic number 0x07; consider using a named constant
+117:38:1:ZL010.magic_number:magic number 0x06; consider using a named constant
+125:34:1:ZL010.magic_number:magic number 0x05; consider using a named constant
+125:46:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+125:52:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+125:58:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+128:38:1:ZL010.magic_number:magic number 0xFFFFFF; consider using a named constant
+134:44:1:ZL010.magic_number:magic number 16385; consider using a named constant
+142:34:1:ZL010.magic_number:magic number 0x05; consider using a named constant

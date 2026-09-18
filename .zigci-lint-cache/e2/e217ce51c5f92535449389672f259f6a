@@ -1,0 +1,14 @@
+17:101:2:ZL300.max_line_length:line exceeds 100 characters (114)
+27:101:2:ZL300.max_line_length:line exceeds 100 characters (111)
+37:101:2:ZL300.max_line_length:line exceeds 100 characters (112)
+12:9:1:ZL009.var_should_be_const:variable 'failing' is never reassigned; consider using 'const'
+13:9:1:ZL009.var_should_be_const:variable 'slot' is never reassigned; consider using 'const'
+24:9:1:ZL009.var_should_be_const:variable 'slot' is never reassigned; consider using 'const'
+34:9:1:ZL009.var_should_be_const:variable 'slot' is never reassigned; consider using 'const'
+43:9:1:ZL009.var_should_be_const:variable 'slot' is never reassigned; consider using 'const'
+36:28:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+46:40:1:ZL010.magic_number:magic number 3; consider using a named constant
+47:71:1:ZL010.magic_number:magic number 4; consider using a named constant
+49:71:1:ZL010.magic_number:magic number 4; consider using a named constant
+55:38:1:ZL010.magic_number:magic number 5; consider using a named constant
+55:70:1:ZL010.magic_number:magic number 3; consider using a named constant

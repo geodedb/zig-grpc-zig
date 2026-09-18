@@ -1,0 +1,269 @@
+2000:56:2:ZL002.no_unreachable:use of 'unreachable' may hide bugs
+2240:76:2:ZL002.no_unreachable:use of 'unreachable' may hide bugs
+287:86:3:ZL003.no_empty_catch:empty catch block suppresses errors
+288:86:3:ZL003.no_empty_catch:empty catch block suppresses errors
+1121:62:3:ZL003.no_empty_catch:empty catch block suppresses errors
+1129:33:3:ZL003.no_empty_catch:empty catch block suppresses errors
+1137:33:3:ZL003.no_empty_catch:empty catch block suppresses errors
+2000:50:2:ZL004.no_catch_unreachable:catch unreachable suppresses error handling
+2240:70:2:ZL004.no_catch_unreachable:catch unreachable suppresses error handling
+3:7:1:ZL201.type_pascalcase:type 'http2' should use PascalCase
+8:11:1:ZL203.const_snakecase:constant 'HTTP2_PREFACE' should use snake_case (or PascalCase for types)
+47:11:1:ZL203.const_snakecase:constant 'DEFAULT_MAX_FRAME_SIZE' should use snake_case (or PascalCase for types)
+51:11:1:ZL203.const_snakecase:constant 'DEFAULT_MAX_RECV_MESSAGE_BYTES' should use snake_case (or PascalCase for types)
+56:11:1:ZL203.const_snakecase:constant 'MAX_HEADER_BLOCK_BYTES' should use snake_case (or PascalCase for types)
+64:11:1:ZL203.const_snakecase:constant 'MAX_SKIPPED_FRAMES' should use snake_case (or PascalCase for types)
+67:11:1:ZL203.const_snakecase:constant 'SETTINGS_HEADER_TABLE_SIZE' should use snake_case (or PascalCase for types)
+68:11:1:ZL203.const_snakecase:constant 'SETTINGS_ENABLE_PUSH' should use snake_case (or PascalCase for types)
+69:11:1:ZL203.const_snakecase:constant 'SETTINGS_MAX_CONCURRENT_STREAMS' should use snake_case (or PascalCase for types)
+70:11:1:ZL203.const_snakecase:constant 'SETTINGS_INITIAL_WINDOW_SIZE' should use snake_case (or PascalCase for types)
+71:11:1:ZL203.const_snakecase:constant 'SETTINGS_MAX_FRAME_SIZE' should use snake_case (or PascalCase for types)
+72:11:1:ZL203.const_snakecase:constant 'SETTINGS_MAX_HEADER_LIST_SIZE' should use snake_case (or PascalCase for types)
+75:11:1:ZL203.const_snakecase:constant 'HTTP2_ERROR_NO_ERROR' should use snake_case (or PascalCase for types)
+76:11:1:ZL203.const_snakecase:constant 'HTTP2_ERROR_PROTOCOL_ERROR' should use snake_case (or PascalCase for types)
+77:11:1:ZL203.const_snakecase:constant 'HTTP2_ERROR_FRAME_SIZE_ERROR' should use snake_case (or PascalCase for types)
+78:11:1:ZL203.const_snakecase:constant 'HTTP2_ERROR_FLOW_CONTROL_ERROR' should use snake_case (or PascalCase for types)
+82:11:1:ZL203.const_snakecase:constant 'INITIAL_WINDOW_SIZE_DEFAULT' should use snake_case (or PascalCase for types)
+88:11:1:ZL203.const_snakecase:constant 'ADVERTISED_INITIAL_WINDOW_SIZE' should use snake_case (or PascalCase for types)
+94:11:1:ZL203.const_snakecase:constant 'MAX_TRACKED_STREAMS' should use snake_case (or PascalCase for types)
+268:7:1:ZL203.const_snakecase:constant 'HPACK_DYN_MAX' should use snake_case (or PascalCase for types)
+299:11:1:ZL203.const_snakecase:constant 'RESPONSE_HEADERS_BYTES' should use snake_case (or PascalCase for types)
+325:11:1:ZL203.const_snakecase:constant 'OK_TRAILERS_BYTES' should use snake_case (or PascalCase for types)
+1949:11:1:ZL203.const_snakecase:constant 'MAX_HPACK_VARINT_CONTINUATIONS' should use snake_case (or PascalCase for types)
+367:101:2:ZL300.max_line_length:line exceeds 100 characters (105)
+471:101:2:ZL300.max_line_length:line exceeds 100 characters (120)
+515:101:2:ZL300.max_line_length:line exceeds 100 characters (116)
+557:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+639:101:2:ZL300.max_line_length:line exceeds 100 characters (106)
+752:101:2:ZL300.max_line_length:line exceeds 100 characters (104)
+760:101:2:ZL300.max_line_length:line exceeds 100 characters (108)
+792:101:2:ZL300.max_line_length:line exceeds 100 characters (106)
+852:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+875:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+899:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+969:101:2:ZL300.max_line_length:line exceeds 100 characters (117)
+983:101:2:ZL300.max_line_length:line exceeds 100 characters (125)
+985:101:2:ZL300.max_line_length:line exceeds 100 characters (101)
+1017:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+1044:101:2:ZL300.max_line_length:line exceeds 100 characters (105)
+1100:101:2:ZL300.max_line_length:line exceeds 100 characters (104)
+1104:101:2:ZL300.max_line_length:line exceeds 100 characters (104)
+1135:101:2:ZL300.max_line_length:line exceeds 100 characters (117)
+1212:101:2:ZL300.max_line_length:line exceeds 100 characters (107)
+1237:101:2:ZL300.max_line_length:line exceeds 100 characters (105)
+1243:101:2:ZL300.max_line_length:line exceeds 100 characters (130)
+1252:101:2:ZL300.max_line_length:line exceeds 100 characters (132)
+1294:101:2:ZL300.max_line_length:line exceeds 100 characters (108)
+1341:101:2:ZL300.max_line_length:line exceeds 100 characters (113)
+1440:101:2:ZL300.max_line_length:line exceeds 100 characters (112)
+1451:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+1476:101:2:ZL300.max_line_length:line exceeds 100 characters (104)
+1480:101:2:ZL300.max_line_length:line exceeds 100 characters (111)
+1510:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+1691:101:2:ZL300.max_line_length:line exceeds 100 characters (112)
+1703:101:2:ZL300.max_line_length:line exceeds 100 characters (102)
+1735:101:2:ZL300.max_line_length:line exceeds 100 characters (111)
+1763:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+1836:101:2:ZL300.max_line_length:line exceeds 100 characters (111)
+1875:101:2:ZL300.max_line_length:line exceeds 100 characters (111)
+1876:101:2:ZL300.max_line_length:line exceeds 100 characters (191)
+1877:101:2:ZL300.max_line_length:line exceeds 100 characters (221)
+1907:101:2:ZL300.max_line_length:line exceeds 100 characters (113)
+2180:101:2:ZL300.max_line_length:line exceeds 100 characters (108)
+2211:101:2:ZL300.max_line_length:line exceeds 100 characters (114)
+2219:101:2:ZL300.max_line_length:line exceeds 100 characters (135)
+2237:101:2:ZL300.max_line_length:line exceeds 100 characters (104)
+2320:101:2:ZL300.max_line_length:line exceeds 100 characters (116)
+2323:101:2:ZL300.max_line_length:line exceeds 100 characters (147)
+2355:101:2:ZL300.max_line_length:line exceeds 100 characters (119)
+2388:101:2:ZL300.max_line_length:line exceeds 100 characters (106)
+2389:101:2:ZL300.max_line_length:line exceeds 100 characters (101)
+165:5:2:ZL301.max_function_lines:function exceeds 80 lines (95)
+1391:5:2:ZL301.max_function_lines:function exceeds 80 lines (203)
+1643:5:2:ZL301.max_function_lines:function exceeds 80 lines (181)
+2044:5:2:ZL301.max_function_lines:function exceeds 80 lines (93)
+1480:111:2:ZL303.max_nesting:nesting depth exceeds 4 (9)
+141:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+180:9:1:ZL009.var_should_be_const:variable 'total' is never reassigned; consider using 'const'
+191:9:1:ZL009.var_should_be_const:variable 'out' is never reassigned; consider using 'const'
+194:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+242:13:1:ZL009.var_should_be_const:variable 'it' is never reassigned; consider using 'const'
+522:13:1:ZL009.var_should_be_const:variable 'trans' is never reassigned; consider using 'const'
+543:13:1:ZL009.var_should_be_const:variable 'bufs' is never reassigned; consider using 'const'
+638:13:1:ZL009.var_should_be_const:variable 'max_frames' is never reassigned; consider using 'const'
+661:29:1:ZL009.var_should_be_const:variable 'ping_data' is never reassigned; consider using 'const'
+678:13:1:ZL009.var_should_be_const:variable 'total' is never reassigned; consider using 'const'
+859:13:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+1152:13:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+1209:13:1:ZL009.var_should_be_const:variable 'header' is never reassigned; consider using 'const'
+1254:13:1:ZL009.var_should_be_const:variable 'header' is never reassigned; consider using 'const'
+1288:13:1:ZL009.var_should_be_const:variable 'offset' is never reassigned; consider using 'const'
+1301:13:1:ZL009.var_should_be_const:variable 'preface_buf' is never reassigned; consider using 'const'
+1392:13:1:ZL009.var_should_be_const:variable 'grpc_buf' is never reassigned; consider using 'const'
+1560:29:1:ZL009.var_should_be_const:variable 'ping_data' is never reassigned; consider using 'const'
+1644:13:1:ZL009.var_should_be_const:variable 'grpc_buf' is never reassigned; consider using 'const'
+1793:29:1:ZL009.var_should_be_const:variable 'ping_data' is never reassigned; consider using 'const'
+1896:13:1:ZL009.var_should_be_const:variable 'out_pos' is never reassigned; consider using 'const'
+1901:17:1:ZL009.var_should_be_const:variable 'bit_i' is never reassigned; consider using 'const'
+1964:13:1:ZL009.var_should_be_const:variable 'pos' is never reassigned; consider using 'const'
+1965:13:1:ZL009.var_should_be_const:variable 'm' is never reassigned; consider using 'const'
+1966:13:1:ZL009.var_should_be_const:variable 'continuations' is never reassigned; consider using 'const'
+2049:13:1:ZL009.var_should_be_const:variable 'pos' is never reassigned; consider using 'const'
+2239:13:1:ZL009.var_should_be_const:variable 'code_buf' is never reassigned; consider using 'const'
+2253:13:1:ZL009.var_should_be_const:variable 'total' is never reassigned; consider using 'const'
+2261:13:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+123:17:1:ZL010.magic_number:magic number 127; consider using a named constant
+124:21:1:ZL010.magic_number:magic number 127; consider using a named constant
+126:31:1:ZL010.magic_number:magic number 7; consider using a named constant
+135:17:1:ZL010.magic_number:magic number 127; consider using a named constant
+139:33:1:ZL010.magic_number:magic number 0x7F; consider using a named constant
+140:21:1:ZL010.magic_number:magic number 127; consider using a named constant
+142:31:1:ZL010.magic_number:magic number 7; consider using a named constant
+143:40:1:ZL010.magic_number:magic number 0x7F; consider using a named constant
+171:27:1:ZL010.magic_number:magic number 126; consider using a named constant
+172:25:1:ZL010.magic_number:magic number 126; consider using a named constant
+180:98:1:ZL010.magic_number:magic number 13; consider using a named constant
+197:14:1:ZL010.magic_number:magic number 0x83; consider using a named constant
+200:14:1:ZL010.magic_number:magic number 0x86; consider using a named constant
+204:14:1:ZL010.magic_number:magic number 0x44; consider using a named constant
+212:14:1:ZL010.magic_number:magic number 0x41; consider using a named constant
+220:14:1:ZL010.magic_number:magic number 0x5f; consider using a named constant
+300:5:1:ZL010.magic_number:magic number 0x88; consider using a named constant
+301:12:1:ZL010.magic_number:magic number 31; consider using a named constant
+326:11:1:ZL010.magic_number:magic number 11; consider using a named constant
+336:35:1:ZL010.magic_number:magic number 24; consider using a named constant
+336:41:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+337:41:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+338:40:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+339:33:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+347:19:1:ZL010.magic_number:magic number 5; consider using a named constant
+457:35:1:ZL010.magic_number:magic number 30; consider using a named constant
+724:41:1:ZL010.magic_number:magic number 5; consider using a named constant
+855:62:1:ZL010.magic_number:magic number 8192; consider using a named constant
+857:59:1:ZL010.magic_number:magic number 6; consider using a named constant
+861:47:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+862:44:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+863:49:1:ZL010.magic_number:magic number 24; consider using a named constant
+863:55:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+864:23:1:ZL010.magic_number:magic number 3; consider using a named constant
+864:55:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+865:23:1:ZL010.magic_number:magic number 4; consider using a named constant
+865:54:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+866:23:1:ZL010.magic_number:magic number 5; consider using a named constant
+866:47:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+867:18:1:ZL010.magic_number:magic number 6; consider using a named constant
+876:45:1:ZL010.magic_number:magic number 13; consider using a named constant
+881:20:1:ZL010.magic_number:magic number 4; consider using a named constant
+885:37:1:ZL010.magic_number:magic number 24; consider using a named constant
+885:43:1:ZL010.magic_number:magic number 0x7F; consider using a named constant
+886:43:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+887:42:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+888:35:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+890:43:1:ZL010.magic_number:magic number 24; consider using a named constant
+890:49:1:ZL010.magic_number:magic number 0x7F; consider using a named constant
+891:50:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+892:49:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+893:42:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+901:45:1:ZL010.magic_number:magic number 9; consider using a named constant
+903:51:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+904:50:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+905:43:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+913:38:1:ZL010.magic_number:magic number 24; consider using a named constant
+913:44:1:ZL010.magic_number:magic number 0x7F; consider using a named constant
+914:45:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+915:44:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+916:37:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+917:45:1:ZL010.magic_number:magic number 24; consider using a named constant
+917:51:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+918:51:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+919:50:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+920:43:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+936:28:1:ZL010.magic_number:magic number 4; consider using a named constant
+1153:20:1:ZL010.magic_number:magic number 6; consider using a named constant
+1153:46:1:ZL010.magic_number:magic number 6; consider using a named constant
+1169:40:1:ZL010.magic_number:magic number 0xFFFFFF; consider using a named constant
+1170:52:1:ZL010.magic_number:magic number 0xFFFFFF; consider using a named constant
+1255:47:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+1256:46:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+1257:39:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+1260:54:1:ZL010.magic_number:magic number 24; consider using a named constant
+1260:60:1:ZL010.magic_number:magic number 0x7F; consider using a named constant
+1261:60:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+1262:59:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+1263:52:1:ZL010.magic_number:magic number 0xFF; consider using a named constant
+1447:46:1:ZL010.magic_number:magic number 5; consider using a named constant
+1696:46:1:ZL010.magic_number:magic number 5; consider using a named constant
+1859:22:1:ZL010.magic_number:magic number 61; consider using a named constant
+1875:20:1:ZL010.magic_number:magic number 5; consider using a named constant
+1876:20:1:ZL010.magic_number:magic number 6; consider using a named constant
+1876:37:1:ZL010.magic_number:magic number 0x14; consider using a named constant
+1877:20:1:ZL010.magic_number:magic number 7; consider using a named constant
+1877:37:1:ZL010.magic_number:magic number 0x5c; consider using a named constant
+1878:37:1:ZL010.magic_number:magic number 0xf8; consider using a named constant
+1879:20:1:ZL010.magic_number:magic number 10; consider using a named constant
+1879:38:1:ZL010.magic_number:magic number 0x3f8; consider using a named constant
+1880:20:1:ZL010.magic_number:magic number 11; consider using a named constant
+1880:38:1:ZL010.magic_number:magic number 0x7fa; consider using a named constant
+1881:20:1:ZL010.magic_number:magic number 12; consider using a named constant
+1881:38:1:ZL010.magic_number:magic number 0xffa; consider using a named constant
+1882:20:1:ZL010.magic_number:magic number 13; consider using a named constant
+1882:38:1:ZL010.magic_number:magic number 0x1ff8; consider using a named constant
+1883:20:1:ZL010.magic_number:magic number 14; consider using a named constant
+1883:38:1:ZL010.magic_number:magic number 0x3ffc; consider using a named constant
+1884:20:1:ZL010.magic_number:magic number 15; consider using a named constant
+1884:38:1:ZL010.magic_number:magic number 0x7ffc; consider using a named constant
+1885:20:1:ZL010.magic_number:magic number 19; consider using a named constant
+1885:38:1:ZL010.magic_number:magic number 0x7fff0; consider using a named constant
+1903:43:1:ZL010.magic_number:magic number 7; consider using a named constant
+1920:32:1:ZL010.magic_number:magic number 19; consider using a named constant
+1981:37:1:ZL010.magic_number:magic number 0x7F; consider using a named constant
+1985:21:1:ZL010.magic_number:magic number 7; consider using a named constant
+1988:18:1:ZL010.magic_number:magic number 7; consider using a named constant
+2060:35:1:ZL010.magic_number:magic number 61; consider using a named constant
+2068:31:1:ZL010.magic_number:magic number 0xC0; consider using a named constant
+2073:51:1:ZL010.magic_number:magic number 4; consider using a named constant
+2073:68:1:ZL010.magic_number:magic number 5; consider using a named constant
+2076:51:1:ZL010.magic_number:magic number 23; consider using a named constant
+2105:31:1:ZL010.magic_number:magic number 0xF0; consider using a named constant
+2105:54:1:ZL010.magic_number:magic number 0xF0; consider using a named constant
+2111:48:1:ZL010.magic_number:magic number 4; consider using a named constant
+2111:65:1:ZL010.magic_number:magic number 5; consider using a named constant
+2112:48:1:ZL010.magic_number:magic number 23; consider using a named constant
+2128:31:1:ZL010.magic_number:magic number 0xE0; consider using a named constant
+2197:40:1:ZL010.magic_number:magic number 5; consider using a named constant
+2251:37:1:ZL010.magic_number:magic number 127; consider using a named constant
+2251:47:1:ZL010.magic_number:magic number 127; consider using a named constant
+2255:30:1:ZL010.magic_number:magic number 12; consider using a named constant
+2264:22:1:ZL010.magic_number:magic number 11; consider using a named constant
+2266:34:1:ZL010.magic_number:magic number 11; consider using a named constant
+2267:14:1:ZL010.magic_number:magic number 11; consider using a named constant
+2276:26:1:ZL010.magic_number:magic number 12; consider using a named constant
+2278:38:1:ZL010.magic_number:magic number 12; consider using a named constant
+2279:18:1:ZL010.magic_number:magic number 12; consider using a named constant
+2310:40:1:ZL010.magic_number:magic number 5; consider using a named constant
+2378:40:1:ZL010.magic_number:magic number 5; consider using a named constant
+4:5:1:ZL011.missing_doc_comment:public declaration 'frame' is missing documentation
+10:1:1:ZL011.missing_doc_comment:public declaration 'TransportError' is missing documentation
+68:1:1:ZL011.missing_doc_comment:public declaration 'SETTINGS_ENABLE_PUSH' is missing documentation
+69:1:1:ZL011.missing_doc_comment:public declaration 'SETTINGS_MAX_CONCURRENT_STREAMS' is missing documentation
+70:1:1:ZL011.missing_doc_comment:public declaration 'SETTINGS_INITIAL_WINDOW_SIZE' is missing documentation
+71:1:1:ZL011.missing_doc_comment:public declaration 'SETTINGS_MAX_FRAME_SIZE' is missing documentation
+72:1:1:ZL011.missing_doc_comment:public declaration 'SETTINGS_MAX_HEADER_LIST_SIZE' is missing documentation
+76:1:1:ZL011.missing_doc_comment:public declaration 'HTTP2_ERROR_PROTOCOL_ERROR' is missing documentation
+77:1:1:ZL011.missing_doc_comment:public declaration 'HTTP2_ERROR_FRAME_SIZE_ERROR' is missing documentation
+78:1:1:ZL011.missing_doc_comment:public declaration 'HTTP2_ERROR_FLOW_CONTROL_ERROR' is missing documentation
+356:1:1:ZL011.missing_doc_comment:public declaration 'Transport' is missing documentation
+471:5:1:ZL011.missing_doc_comment:public declaration 'initClient' is missing documentation
+493:5:1:ZL011.missing_doc_comment:public declaration 'initServer' is missing documentation
+515:5:1:ZL011.missing_doc_comment:public declaration 'initServerTls' is missing documentation
+574:5:1:ZL011.missing_doc_comment:public declaration 'deinit' is missing documentation
+707:5:1:ZL011.missing_doc_comment:public declaration 'hpackDynPushForTest' is missing documentation
+710:5:1:ZL011.missing_doc_comment:public declaration 'hpackDynGetForTest' is missing documentation
+4:31:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+8:27:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+367:74:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+1859:84:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+2245:36:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+1462:50:1:ZL603.missing_defer_cleanup:resource '.alloc(' may not be properly cleaned up; consider using defer
+1716:50:1:ZL603.missing_defer_cleanup:resource '.alloc(' may not be properly cleaned up; consider using defer
+356:21:1:ZL605.large_struct_copy:struct 'Transport' has 238 fields; consider passing by pointer to avoid copies

@@ -1,0 +1,44 @@
+87:45:1:ZL103.no_c_allocator:c_allocator bypasses Zig's memory safety; prefer std.heap.GeneralPurposeAllocator
+119:43:1:ZL103.no_c_allocator:c_allocator bypasses Zig's memory safety; prefer std.heap.GeneralPurposeAllocator
+93:15:1:ZL203.const_snakecase:constant 'DEFAULT_MAX_CONNS' should use snake_case (or PascalCase for types)
+96:15:1:ZL203.const_snakecase:constant 'DEFAULT_FLOW_CREDIT_TIMEOUT_MS' should use snake_case (or PascalCase for types)
+122:15:1:ZL203.const_snakecase:constant 'DEFAULT_CONN_STACK_SIZE' should use snake_case (or PascalCase for types)
+132:15:1:ZL203.const_snakecase:constant 'MIN_CONN_STACK_SIZE' should use snake_case (or PascalCase for types)
+138:15:1:ZL203.const_snakecase:constant 'DEFAULT_BIND_ADDRESS' should use snake_case (or PascalCase for types)
+32:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+33:101:2:ZL300.max_line_length:line exceeds 100 characters (106)
+232:101:2:ZL300.max_line_length:line exceeds 100 characters (106)
+238:101:2:ZL300.max_line_length:line exceeds 100 characters (140)
+313:101:2:ZL300.max_line_length:line exceeds 100 characters (136)
+341:101:2:ZL300.max_line_length:line exceeds 100 characters (112)
+386:101:2:ZL300.max_line_length:line exceeds 100 characters (114)
+390:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+444:101:2:ZL300.max_line_length:line exceeds 100 characters (101)
+452:101:2:ZL300.max_line_length:line exceeds 100 characters (109)
+33:24:2:ZL301.max_function_lines:function exceeds 80 lines (465)
+444:95:2:ZL303.max_nesting:nesting depth exceeds 4 (7)
+335:13:1:ZL009.var_should_be_const:variable 'trans' is never reassigned; consider using 'const'
+358:13:1:ZL009.var_should_be_const:variable 'message_stream' is never reassigned; consider using 'const'
+203:43:1:ZL010.magic_number:magic number 10; consider using a named constant
+432:62:1:ZL010.magic_number:magic number 13; consider using a named constant
+489:54:1:ZL010.magic_number:magic number 12; consider using a named constant
+492:57:1:ZL010.magic_number:magic number 12; consider using a named constant
+10:1:1:ZL011.missing_doc_comment:public declaration 'Transport' is missing documentation
+11:1:1:ZL011.missing_doc_comment:public declaration 'TlsIo' is missing documentation
+29:1:1:ZL011.missing_doc_comment:public declaration 'Handler' is missing documentation
+36:1:1:ZL011.missing_doc_comment:public declaration 'GrpcServer' is missing documentation
+232:5:1:ZL011.missing_doc_comment:public declaration 'init' is missing documentation
+264:5:1:ZL011.missing_doc_comment:public declaration 'deinit' is missing documentation
+270:5:1:ZL011.missing_doc_comment:public declaration 'start' is missing documentation
+2:23:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+4:29:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+5:22:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+6:27:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+7:24:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+145:25:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+165:25:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+189:25:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+213:25:1:ZL502.platform_syscalls:low-level system call 'std.c.' may not be portable; prefer std library abstractions
+313:28:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer
+444:25:1:ZL604.expensive_operation:'std.log.' in loop may impact performance
+490:21:1:ZL604.expensive_operation:'std.log.' in loop may impact performance

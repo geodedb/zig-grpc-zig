@@ -1,0 +1,23 @@
+154:32:1:ZL103.no_c_allocator:c_allocator bypasses Zig's memory safety; prefer std.heap.GeneralPurposeAllocator
+19:7:1:ZL201.type_pascalcase:type 'http2' should use PascalCase
+132:59:2:ZL303.max_nesting:nesting depth exceeds 4 (6)
+71:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+110:9:1:ZL009.var_should_be_const:variable 'trans' is never reassigned; consider using 'const'
+115:9:1:ZL009.var_should_be_const:variable 'outcome' is never reassigned; consider using 'const'
+119:9:1:ZL009.var_should_be_const:variable 'iter' is never reassigned; consider using 'const'
+90:53:1:ZL010.magic_number:magic number 10; consider using a named constant
+120:19:1:ZL010.magic_number:magic number 20; consider using a named constant
+127:42:1:ZL010.magic_number:magic number 5; consider using a named constant
+132:46:1:ZL010.magic_number:magic number 5; consider using a named constant
+133:86:1:ZL010.magic_number:magic number 5; consider using a named constant
+197:34:1:ZL010.magic_number:magic number 12; consider using a named constant
+20:5:1:ZL011.missing_doc_comment:public declaration 'frame' is missing documentation
+153:1:1:ZL011.missing_doc_comment:public declaration 'main' is missing documentation
+20:31:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+162:54:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+163:54:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+172:47:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+183:47:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+194:47:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+200:22:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
+165:24:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer

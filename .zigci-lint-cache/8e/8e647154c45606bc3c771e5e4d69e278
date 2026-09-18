@@ -1,0 +1,11 @@
+114:55:3:ZL003.no_empty_catch:empty catch block suppresses errors
+21:9:1:ZL103.no_c_allocator:c_allocator bypasses Zig's memory safety; prefer std.heap.GeneralPurposeAllocator
+71:9:1:ZL009.var_should_be_const:variable 'off' is never reassigned; consider using 'const'
+112:9:1:ZL009.var_should_be_const:variable 'scratch' is never reassigned; consider using 'const'
+113:9:1:ZL009.var_should_be_const:variable 'dest' is never reassigned; consider using 'const'
+122:9:1:ZL009.var_should_be_const:variable 'gpa' is never reassigned; consider using 'const'
+103:9:1:ZL010.magic_number:magic number 0x04; consider using a named constant
+135:36:1:ZL010.magic_number:magic number 150; consider using a named constant
+145:36:1:ZL010.magic_number:magic number 250; consider using a named constant
+117:1:1:ZL011.missing_doc_comment:public declaration 'main' is missing documentation
+131:24:1:ZL603.missing_defer_cleanup:resource 'std.Thread.spawn(' may not be properly cleaned up; consider using defer

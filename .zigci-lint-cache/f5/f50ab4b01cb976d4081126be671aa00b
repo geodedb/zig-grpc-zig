@@ -1,0 +1,8 @@
+22:13:1:ZL009.var_should_be_const:variable 'it' is never reassigned; consider using 'const'
+3:1:1:ZL011.missing_doc_comment:public declaration 'HealthStatus' is missing documentation
+10:1:1:ZL011.missing_doc_comment:public declaration 'HealthCheck' is missing documentation
+14:5:1:ZL011.missing_doc_comment:public declaration 'init' is missing documentation
+21:5:1:ZL011.missing_doc_comment:public declaration 'deinit' is missing documentation
+27:5:1:ZL011.missing_doc_comment:public declaration 'setStatus' is missing documentation
+40:5:1:ZL011.missing_doc_comment:public declaration 'getStatus' is missing documentation
+44:5:1:ZL011.missing_doc_comment:public declaration 'check' is missing documentation

@@ -1,0 +1,42 @@
+61:101:2:ZL300.max_line_length:line exceeds 100 characters (108)
+146:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+147:101:2:ZL300.max_line_length:line exceeds 100 characters (103)
+32:9:1:ZL009.var_should_be_const:variable 'dot_count' is never reassigned; consider using 'const'
+108:9:1:ZL009.var_should_be_const:variable 'gpa' is never reassigned; consider using 'const'
+113:9:1:ZL009.var_should_be_const:variable 'signer' is never reassigned; consider using 'const'
+118:9:1:ZL009.var_should_be_const:variable 'verifier' is never reassigned; consider using 'const'
+128:9:1:ZL009.var_should_be_const:variable 'b' is never reassigned; consider using 'const'
+139:9:1:ZL009.var_should_be_const:variable 'tag' is never reassigned; consider using 'const'
+143:9:1:ZL009.var_should_be_const:variable 'tag2' is never reassigned; consider using 'const'
+154:9:1:ZL009.var_should_be_const:variable 'a' is never reassigned; consider using 'const'
+129:17:1:ZL010.magic_number:magic number 0xAA; consider using a named constant
+130:17:1:ZL010.magic_number:magic number 0xAA; consider using a named constant
+146:9:1:ZL010.magic_number:magic number 0x5b; consider using a named constant
+146:15:1:ZL010.magic_number:magic number 0xdc; consider using a named constant
+146:21:1:ZL010.magic_number:magic number 0xc1; consider using a named constant
+146:27:1:ZL010.magic_number:magic number 0x46; consider using a named constant
+146:33:1:ZL010.magic_number:magic number 0xbf; consider using a named constant
+146:39:1:ZL010.magic_number:magic number 0x60; consider using a named constant
+146:45:1:ZL010.magic_number:magic number 0x75; consider using a named constant
+146:51:1:ZL010.magic_number:magic number 0x4e; consider using a named constant
+146:57:1:ZL010.magic_number:magic number 0x6a; consider using a named constant
+146:63:1:ZL010.magic_number:magic number 0x04; consider using a named constant
+146:69:1:ZL010.magic_number:magic number 0x24; consider using a named constant
+146:75:1:ZL010.magic_number:magic number 0x26; consider using a named constant
+146:87:1:ZL010.magic_number:magic number 0x95; consider using a named constant
+146:93:1:ZL010.magic_number:magic number 0x75; consider using a named constant
+146:99:1:ZL010.magic_number:magic number 0xc7; consider using a named constant
+147:9:1:ZL010.magic_number:magic number 0x5a; consider using a named constant
+147:21:1:ZL010.magic_number:magic number 0x3f; consider using a named constant
+147:33:1:ZL010.magic_number:magic number 0x9d; consider using a named constant
+147:39:1:ZL010.magic_number:magic number 0x27; consider using a named constant
+147:45:1:ZL010.magic_number:magic number 0x39; consider using a named constant
+147:51:1:ZL010.magic_number:magic number 0x83; consider using a named constant
+147:57:1:ZL010.magic_number:magic number 0x9d; consider using a named constant
+147:63:1:ZL010.magic_number:magic number 0xec; consider using a named constant
+147:69:1:ZL010.magic_number:magic number 0x58; consider using a named constant
+147:75:1:ZL010.magic_number:magic number 0xb9; consider using a named constant
+147:87:1:ZL010.magic_number:magic number 0xec; consider using a named constant
+147:93:1:ZL010.magic_number:magic number 0x38; consider using a named constant
+147:99:1:ZL010.magic_number:magic number 0x43; consider using a named constant
+19:22:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path

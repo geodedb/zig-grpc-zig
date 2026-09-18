@@ -1,0 +1,22 @@
+17:15:1:ZL203.const_snakecase:constant 'END_STREAM' should use snake_case (or PascalCase for types)
+18:15:1:ZL203.const_snakecase:constant 'END_HEADERS' should use snake_case (or PascalCase for types)
+53:13:1:ZL009.var_should_be_const:variable 'frame' is never reassigned; consider using 'const'
+7:18:1:ZL010.magic_number:magic number 0x3; consider using a named constant
+8:16:1:ZL010.magic_number:magic number 0x4; consider using a named constant
+9:20:1:ZL010.magic_number:magic number 0x5; consider using a named constant
+10:12:1:ZL010.magic_number:magic number 0x6; consider using a named constant
+11:14:1:ZL010.magic_number:magic number 0x7; consider using a named constant
+13:20:1:ZL010.magic_number:magic number 0x9; consider using a named constant
+3:1:1:ZL011.missing_doc_comment:public declaration 'FrameType' is missing documentation
+16:1:1:ZL011.missing_doc_comment:public declaration 'FrameFlags' is missing documentation
+17:5:1:ZL011.missing_doc_comment:public declaration 'END_STREAM' is missing documentation
+18:5:1:ZL011.missing_doc_comment:public declaration 'END_HEADERS' is missing documentation
+19:5:1:ZL011.missing_doc_comment:public declaration 'PADDED' is missing documentation
+20:5:1:ZL011.missing_doc_comment:public declaration 'PRIORITY' is missing documentation
+23:1:1:ZL011.missing_doc_comment:public declaration 'Frame' is missing documentation
+30:5:1:ZL011.missing_doc_comment:public declaration 'init' is missing documentation
+40:5:1:ZL011.missing_doc_comment:public declaration 'deinit' is missing documentation
+44:5:1:ZL011.missing_doc_comment:public declaration 'encode' is missing documentation
+52:5:1:ZL011.missing_doc_comment:public declaration 'decode' is missing documentation
+36:37:1:ZL603.missing_defer_cleanup:resource '.alloc(' may not be properly cleaned up; consider using defer
+59:38:1:ZL603.missing_defer_cleanup:resource '.alloc(' may not be properly cleaned up; consider using defer

@@ -1,0 +1,26 @@
+55:19:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+56:15:2:ZL001.no_undefined:use of 'undefined' may hide uninitialized memory bugs
+21:7:1:ZL201.type_pascalcase:type 'http2' should use PascalCase
+113:9:1:ZL009.var_should_be_const:variable 'i' is never reassigned; consider using 'const'
+185:9:1:ZL009.var_should_be_const:variable 'capture' is never reassigned; consider using 'const'
+188:9:1:ZL009.var_should_be_const:variable 'trans' is never reassigned; consider using 'const'
+89:48:1:ZL010.magic_number:magic number 9; consider using a named constant
+116:37:1:ZL010.magic_number:magic number 11; consider using a named constant
+118:68:1:ZL010.magic_number:magic number 11; consider using a named constant
+119:10:1:ZL010.magic_number:magic number 11; consider using a named constant
+129:37:1:ZL010.magic_number:magic number 12; consider using a named constant
+131:69:1:ZL010.magic_number:magic number 12; consider using a named constant
+132:10:1:ZL010.magic_number:magic number 12; consider using a named constant
+133:37:1:ZL010.magic_number:magic number 15; consider using a named constant
+135:72:1:ZL010.magic_number:magic number 15; consider using a named constant
+136:10:1:ZL010.magic_number:magic number 15; consider using a named constant
+150:28:1:ZL010.magic_number:magic number 7; consider using a named constant
+152:35:1:ZL010.magic_number:magic number 7; consider using a named constant
+154:48:1:ZL010.magic_number:magic number 9; consider using a named constant
+171:38:1:ZL010.magic_number:magic number 7; consider using a named constant
+176:15:1:ZL010.magic_number:magic number 11; consider using a named constant
+191:35:1:ZL010.magic_number:magic number 3; consider using a named constant
+191:38:1:ZL010.magic_number:magic number 12; consider using a named constant
+199:15:1:ZL010.magic_number:magic number 11; consider using a named constant
+22:5:1:ZL011.missing_doc_comment:public declaration 'frame' is missing documentation
+22:31:1:ZL501.hardcoded_path_separator:hardcoded path may not work across operating systems; consider using std.fs.path
