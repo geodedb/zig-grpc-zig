@@ -22,7 +22,7 @@ default:
   tags:
     - company
     - linux
-    - x86
+    - amd64
 
 include:
   - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
@@ -34,20 +34,20 @@ include:
   # Security scanning.
   - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
   # SBOM.
   - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
   - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
   # Semantic release on main / tags.
   - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       # Create the GitLab Release with CI_JOB_TOKEN: the group GITLAB_TOKEN
       # lacks api scope, so the default glab path fails with 403 (SONNY-2447).
       release_auth: job_token
@@ -55,14 +55,14 @@ include:
   # Zig formatting (Linux). Paths cover everything we author in this repo.
   - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       paths: "src/ examples/ integration_test/ interop/zig/"
 
   # Zig build (Linux): compile lib + tests via the build.zig `check` step.
   - component: gitlab.devnw.com/platform/ci-catalog/zig-build@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       stage: build
       zig_version: "0.16.0"
       build_options: "check"
@@ -79,28 +79,28 @@ include:
       job_suffix: "-unit-debug"
       test_step: "test"
       optimize: "Debug"
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesafe"
       test_step: "test"
       optimize: "ReleaseSafe"
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-releasefast"
       test_step: "test"
       optimize: "ReleaseFast"
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.58.0
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesmall"
       test_step: "test"
       optimize: "ReleaseSmall"
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
   # Cross-OS build smoke (gated). The Linux test matrix above is the source
   # of truth; macOS/Windows just confirm we still compile everywhere. The
@@ -133,7 +133,7 @@ include:
       tags: ["company", "windows"]
   - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.58.0
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
 variables:
   ZIG_VERSION: "0.16.0"
@@ -309,7 +309,7 @@ interop-h2spec:
   image: "ubuntu:26.04"
   # x86: the job downloads the h2spec_linux_amd64 release binary, which fails
   # with "Exec format error" when the job lands on an ARM Linux runner.
-  tags: ["company", "linux", "x86"]
+  tags: ["company", "linux", amd64]
   needs: ["zig-build-0.16.0"]
   before_script:
     - apt-get update -qq
@@ -348,7 +348,7 @@ fips-deps:
   stage: build
   # Pin to x86: fips-deps hands a compiled OpenSSL to test-fips as an
   # artifact, so both jobs must run on the same CPU architecture.
-  tags: [company, linux, x86]
+  tags: [company, linux, amd64]
   script:
     # GitLab artifacts must live under $CI_PROJECT_DIR — /usr/local/ssl is
     # outside the project dir and cannot be uploaded, so build into a
@@ -372,7 +372,7 @@ test-fips:
   stage: test
   # Pin to x86: fips-deps hands a compiled OpenSSL to test-fips as an
   # artifact, so both jobs must run on the same CPU architecture.
-  tags: [company, linux, x86]
+  tags: [company, linux, amd64]
   script:
     - OPENSSL_CONF="$CI_PROJECT_DIR/.openssl-fips/ssl/openssl.cnf" zig build test -Dfips=true -Dopenssl_path="$CI_PROJECT_DIR/.openssl-fips" --summary all
   needs:
@@ -385,7 +385,7 @@ test-fips:
 hook-env-regression:
   stage: lint
   image: python:3.15-slim-bookworm
-  tags: [company, linux, x86]
+  tags: [company, linux, amd64]
   before_script:
     - apt-get update -qq && apt-get install -y --no-install-recommends git
   script:
@@ -395,7 +395,7 @@ hook-env-regression:
 test-source-package:
   extends: .zig-host-base
   stage: test
-  tags: [company, linux, x86]
+  tags: [company, linux, amd64]
   needs: []
   script:
     - python3 scripts/check_source_package.py --jobs 2
