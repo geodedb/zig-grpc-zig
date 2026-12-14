@@ -13,6 +13,18 @@ const std = @import("std");
 const testing = std.testing;
 const server_mod = @import("server.zig");
 
+test "SONNY6477 initWithBind binds IPv4 and IPv6 loopback" {
+    inline for (.{ "127.0.0.1", "::1" }) |host| {
+        var server = try server_mod.GrpcServer.initWithBind(testing.allocator, testing.io, host, 0, "test-only-key");
+        defer server.deinit();
+        const expected = try std.Io.net.IpAddress.parse(host, 0);
+        try testing.expectEqualDeep(expected, server.address);
+        try testing.expect(server.server.socket.address.getPort() != 0);
+        var connection = try server.server.socket.address.connect(testing.io, .{ .mode = .stream });
+        defer connection.close(testing.io);
+    }
+}
+
 test "maxConnsFromEnv falls back to default when env var missing" {
     // We don't set the env var here — std.process.getEnvVarOwned
     // returns error.EnvironmentVariableNotFound, which the helper
