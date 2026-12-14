@@ -297,7 +297,7 @@ pub const GrpcServer = struct {
     /// Like `init` but binds the given interface (e.g. "0.0.0.0" for a
     /// deliberate public bind). Closes O1 (#53).
     pub fn initWithBind(allocator: std.mem.Allocator, io: std.Io, bind_address: []const u8, port: u16, secret_key: []const u8) !GrpcServer {
-        const address = try net.IpAddress.parseIp4(bind_address, port);
+        const address = try net.IpAddress.parse(bind_address, port);
         const server = try address.listen(io, .{ .reuse_address = true });
         // Resolve the admission cap. Fall back silently to the default
         // on any malformed env value rather than refusing to boot.
