@@ -728,6 +728,25 @@ pub const Transport = struct {
     /// false (no extra read) rather than risk blocking on the raw socket.
     fn peerBytesPending(self: *Transport, timeout_ms: i32) bool {
         if (self.tls_io != null) return false;
+        if (@import("builtin").os.tag == .windows) {
+            // Zig 0.16 does not expose WSAPoll; mirror winsock2.h's ABI.
+            const WinsockPoll = struct {
+                const PollFd = extern struct {
+                    fd: std.Io.net.Socket.Handle,
+                    events: i16,
+                    revents: i16,
+                };
+                extern "ws2_32" fn WSAPoll(fds: [*]PollFd, count: u32, timeout: i32) callconv(.winapi) i32;
+            };
+            const readable: i16 = 0x0100; // POLLRDNORM
+            var fds = [_]WinsockPoll.PollFd{.{
+                .fd = self.stream.socket.handle,
+                .events = readable,
+                .revents = 0,
+            }};
+            const n = WinsockPoll.WSAPoll(&fds, 1, timeout_ms);
+            return n > 0 and (fds[0].revents & readable) != 0;
+        }
         var fds = [_]std.posix.pollfd{.{
             .fd = self.stream.socket.handle,
             .events = std.posix.POLL.IN,
