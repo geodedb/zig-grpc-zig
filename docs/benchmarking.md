@@ -16,16 +16,19 @@ The gRPC-zig benchmarking tool provides comprehensive performance measurements f
 ### Local Testing
 
 1. **Build the project**:
+
    ```bash
    zig build
    ```
 
 2. **Run benchmarks with default settings**:
+
    ```bash
    ./scripts/run_benchmark.sh
    ```
 
 3. **Run benchmarks with custom parameters**:
+
    ```bash
    ./zig-out/bin/grpc-benchmark --requests 1000 --clients 10 --output json
    ```
@@ -84,7 +87,7 @@ The CI system checks for performance regressions using these thresholds:
 
 ### Text Format
 
-```
+```text
 Benchmark Results:
 ==================
 Total Requests: 1000
