@@ -75,3 +75,50 @@ test "ClientMux.init closes the socket when setup fails" {
         try expectSetupFailureClosesSocket(ClientMux, failing.allocator());
     }
 }
+
+/// Server side of the HTTP/2 setup (SETTINGS, ACK, WINDOW_UPDATE) followed by
+/// the complete response "hi" on stream 1.
+const setup_and_response = [_]u8{
+    0, 0, 0, 4, 0, 0, 0, 0, 0,
+    0, 0, 0, 4, 1, 0, 0, 0, 0,
+    0, 0, 4, 8, 0, 0, 0, 0, 0,
+    0, 0, 0, 1, //
+    0, 0, 7, 0,
+    1, 0, 0, 0,
+    1,
+    0, 0, 0, 0, 2, 'h', 'i', //
+};
+
+fn acceptAndRespond(peer: *Peer) void {
+    const conn = peer.server.accept(testing.io) catch return;
+    peer.conn = conn;
+    var writer = conn.writer(testing.io, &.{});
+    writer.interface.writeAll(&setup_and_response) catch {};
+}
+
+test "GrpcClient.streamCall releases messages on allocation failure" {
+    var completed: u32 = 0;
+    for (0..24) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const allocator = failing.allocator();
+
+        var peer = try Peer.listen();
+        defer peer.deinit();
+        const thread = try std.Thread.spawn(.{}, acceptAndRespond, .{&peer});
+        const result = GrpcClient.init(allocator, testing.io, "127.0.0.1", peer.port());
+        thread.join();
+        var client = result catch continue;
+        defer client.deinit();
+
+        var out: std.ArrayList([]u8) = .empty;
+        defer {
+            for (out.items) |message| allocator.free(message);
+            out.deinit(allocator);
+        }
+        client.streamCall("/Echo", "x", .none, &out) catch continue;
+        try testing.expectEqual(@as(usize, 1), out.items.len);
+        try testing.expectEqualStrings("hi", out.items[0]);
+        completed += 1;
+    }
+    try testing.expect(completed > 0);
+}

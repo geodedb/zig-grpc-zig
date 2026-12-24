@@ -124,6 +124,9 @@ pub const ClientMux = struct {
 
         const address = try net.IpAddress.resolve(io, host, port);
         const conn = try address.connect(io, .{ .mode = .stream });
+        // Until `self.transport` owns the socket; its deinit closes it.
+        var conn_owned = true;
+        errdefer if (conn_owned) conn.close(io);
         transport.setRpcSocketOptions(conn.socket.handle);
 
         const host_owned = try allocator.dupe(u8, host);
@@ -140,6 +143,7 @@ pub const ClientMux = struct {
             .host = host_owned,
             .streams = std.AutoHashMap(u31, *StreamSlot).init(allocator),
         };
+        conn_owned = false;
         errdefer self.transport.deinit();
         errdefer self.streams.deinit();
 

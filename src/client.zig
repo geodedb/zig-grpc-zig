@@ -31,6 +31,7 @@ pub const GrpcClient = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, host: []const u8, port: u16) !GrpcClient {
         const address = try net.IpAddress.resolve(io, host, port);
         const connection = try address.connect(io, .{ .mode = .stream });
+        errdefer connection.close(io);
         transport.setRpcSocketOptions(connection.socket.handle);
 
         const authority = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
@@ -94,6 +95,7 @@ pub const GrpcClient = struct {
                     return err;
                 };
                 self.allocator.free(raw);
+                errdefer self.allocator.free(decompressed);
                 try out.append(self.allocator, decompressed);
             }
             if (sf.end_stream) break;

@@ -52,13 +52,11 @@ pub const Compression = struct {
                         @intCast(data.len),
                     );
 
-                if (result != c.Z_OK) {
-                    self.allocator.free(compressed_buf);
-                    return CompressionError.CompressionFailed;
-                }
+                if (result != c.Z_OK) return CompressionError.CompressionFailed;
 
-                // Resize to actual compressed size
-                return self.allocator.realloc(compressed_buf, dest_len) catch compressed_buf[0..dest_len];
+                // Resize to actual compressed size. The caller frees the
+                // returned slice, so its length must match the allocation.
+                return try self.allocator.realloc(compressed_buf, dest_len);
             },
         }
     }
