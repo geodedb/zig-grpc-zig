@@ -299,7 +299,7 @@ pub const ClientMux = struct {
         if (slot.err) |e| return e;
 
         // Decompress and hand back to caller as an owned slice.
-        const result = try self.compression.decompress(slot.data.items, compression_alg);
+        const result = try self.compression.decompressLimited(slot.data.items, compression_alg, self.transport.max_recv_message_bytes);
         observability.endClientSpan(__obs_span, 0); // gRPC OK
         return result;
     }

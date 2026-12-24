@@ -90,7 +90,7 @@ pub const GrpcClient = struct {
         while (true) {
             const sf = try self.transport.readStreamFrameOnStream(sid);
             if (sf.data) |raw| {
-                const decompressed = self.compression.decompress(raw, compression_alg) catch |err| {
+                const decompressed = self.compression.decompressLimited(raw, compression_alg, self.transport.max_recv_message_bytes) catch |err| {
                     self.allocator.free(raw);
                     return err;
                 };
@@ -168,7 +168,7 @@ pub const GrpcClient = struct {
         defer self.allocator.free(response_bytes);
 
         // Decompress response
-        const result = try self.compression.decompress(response_bytes, compression_alg);
+        const result = try self.compression.decompressLimited(response_bytes, compression_alg, self.transport.max_recv_message_bytes);
         observability.endClientSpan(__obs_span, 0); // gRPC OK
         return result;
     }

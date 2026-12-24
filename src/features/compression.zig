@@ -61,18 +61,25 @@ pub const Compression = struct {
         }
     }
 
+    /// Decompresses `data`, whose output may be at most 64 times as long.
     pub fn decompress(self: *Compression, data: []const u8, algorithm: Algorithm) ![]u8 {
+        return self.decompressLimited(data, algorithm, data.len *| 64);
+    }
+
+    /// Decompresses `data`; an output longer than `max_len` is
+    /// `DecompressionFailed`, and no larger buffer is ever allocated.
+    pub fn decompressLimited(self: *Compression, data: []const u8, algorithm: Algorithm, max_len: usize) ![]u8 {
+        if (algorithm == .none and data.len > max_len) return CompressionError.DecompressionFailed;
         switch (algorithm) {
             .none => return self.allocator.dupe(u8, data),
             .gzip, .deflate => {
                 if (data.len == 0) return self.allocator.dupe(u8, data);
 
                 // Start with a buffer 4x the compressed size
-                var decompressed_size: usize = data.len * 4;
+                var decompressed_size: usize = @min(data.len *| 4, max_len);
 
                 // Try decompressing, growing buffer if needed
-                var attempts: u32 = 0;
-                while (attempts < 5) : (attempts += 1) {
+                while (true) {
                     const decompressed_buf = try self.allocator.alloc(u8, decompressed_size);
                     errdefer self.allocator.free(decompressed_buf);
 
@@ -89,16 +96,15 @@ pub const Compression = struct {
                         // returned slice, so its length must match the allocation.
                         return try self.allocator.realloc(decompressed_buf, dest_len);
                     } else if (result == c.Z_BUF_ERROR) {
+                        if (decompressed_size == max_len) return CompressionError.DecompressionFailed;
                         // Buffer too small, double the size and try again
                         self.allocator.free(decompressed_buf);
-                        decompressed_size *= 2;
+                        decompressed_size = @min(decompressed_size *| 2, max_len);
                     } else {
                         // Other error
                         return CompressionError.DecompressionFailed;
                     }
                 }
-
-                return CompressionError.DecompressionFailed;
             },
         }
     }

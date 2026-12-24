@@ -143,6 +143,29 @@ test "compression - output beyond the expansion bound returns an error" {
     try testing.expectError(error.DecompressionFailed, comp.decompress(compressed, .gzip));
 }
 
+test "compression - decompressed output stays within the given limit" {
+    const compression = @import("features/compression.zig");
+    var comp = compression.Compression.init(testing.allocator);
+
+    const original = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(original);
+    @memset(original, 0);
+    const compressed = try comp.compress(original, .gzip);
+    defer testing.allocator.free(compressed);
+
+    // Exactly at the limit, whatever the ratio.
+    const out = try comp.decompressLimited(compressed, .gzip, original.len);
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u8, original, out);
+
+    // One byte over it, without ever allocating more than the limit.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var limited = compression.Compression.init(failing.allocator());
+    try testing.expectError(error.DecompressionFailed, limited.decompressLimited(compressed, .gzip, original.len - 1));
+    try testing.expect(failing.allocated_bytes < 3 * original.len);
+    try testing.expectError(error.DecompressionFailed, limited.decompressLimited("abcd", .none, 3));
+}
+
 test "compression - allocation failures keep buffer ownership" {
     const compression = @import("features/compression.zig");
 
