@@ -119,6 +119,81 @@ test "compression - none algorithm" {
     try testing.expectEqualStrings(original, decompressed);
 }
 
+test "compression - undecodable input returns an error" {
+    const compression = @import("features/compression.zig");
+    var comp = compression.Compression.init(testing.allocator);
+
+    const garbage = [_]u8{0xff} ** 64;
+    try testing.expectError(error.DecompressionFailed, comp.decompress(&garbage, .gzip));
+    try testing.expectError(error.DecompressionFailed, comp.decompress(&garbage, .deflate));
+}
+
+test "compression - output beyond the expansion bound returns an error" {
+    const compression = @import("features/compression.zig");
+    var comp = compression.Compression.init(testing.allocator);
+
+    const original = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(original);
+    @memset(original, 0);
+
+    const compressed = try comp.compress(original, .gzip);
+    defer testing.allocator.free(compressed);
+    try testing.expect(original.len > compressed.len * 64);
+
+    try testing.expectError(error.DecompressionFailed, comp.decompress(compressed, .gzip));
+}
+
+test "compression - allocation failures keep buffer ownership" {
+    const compression = @import("features/compression.zig");
+
+    // Compresses about 20 times, so decompress has to grow its buffer.
+    const original = "ownership " ** 60;
+    var plain = compression.Compression.init(testing.allocator);
+    const compressed = try plain.compress(original, .deflate);
+    defer testing.allocator.free(compressed);
+    try testing.expect(original.len > compressed.len * 8);
+
+    // In-place shrinking is refused so that the final shrink allocates too.
+    var completed: u32 = 0;
+    for (0..16) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        const allocator = failing.allocator();
+        var comp = compression.Compression.init(allocator);
+
+        if (comp.compress(original, .deflate)) |out| {
+            defer allocator.free(out);
+            try testing.expectEqualSlices(u8, compressed, out);
+            completed += 1;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(completed > 0);
+
+    completed = 0;
+    for (0..16) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = fail_index,
+            .resize_fail_index = 0,
+        });
+        const allocator = failing.allocator();
+        var comp = compression.Compression.init(allocator);
+
+        if (comp.decompress(compressed, .deflate)) |out| {
+            defer allocator.free(out);
+            try testing.expectEqualStrings(original, out);
+            completed += 1;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(completed > 0);
+}
+
+test {
+    // Socket ownership while a client connection is being set up.
+    _ = @import("client_setup_test.zig");
+}
+
 test {
     // Full HPACK decoder used by the server reader (h2spec gate).
     _ = @import("hpack_decoder.zig");
