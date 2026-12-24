@@ -71,12 +71,13 @@ pub const Compression = struct {
 
                 // Start with a buffer 4x the compressed size
                 var decompressed_size: usize = data.len * 4;
-                var decompressed_buf = try self.allocator.alloc(u8, decompressed_size);
-                errdefer self.allocator.free(decompressed_buf);
 
                 // Try decompressing, growing buffer if needed
                 var attempts: u32 = 0;
                 while (attempts < 5) : (attempts += 1) {
+                    const decompressed_buf = try self.allocator.alloc(u8, decompressed_size);
+                    errdefer self.allocator.free(decompressed_buf);
+
                     var dest_len: c.uLongf = @intCast(decompressed_size);
                     const result = c.uncompress(
                         decompressed_buf.ptr,
@@ -86,21 +87,19 @@ pub const Compression = struct {
                     );
 
                     if (result == c.Z_OK) {
-                        // Success! Resize to actual size
-                        return self.allocator.realloc(decompressed_buf, dest_len) catch decompressed_buf[0..dest_len];
+                        // Success! Resize to actual size. The caller frees the
+                        // returned slice, so its length must match the allocation.
+                        return try self.allocator.realloc(decompressed_buf, dest_len);
                     } else if (result == c.Z_BUF_ERROR) {
                         // Buffer too small, double the size and try again
                         self.allocator.free(decompressed_buf);
                         decompressed_size *= 2;
-                        decompressed_buf = try self.allocator.alloc(u8, decompressed_size);
                     } else {
                         // Other error
-                        self.allocator.free(decompressed_buf);
                         return CompressionError.DecompressionFailed;
                     }
                 }
 
-                self.allocator.free(decompressed_buf);
                 return CompressionError.DecompressionFailed;
             },
         }
