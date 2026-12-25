@@ -641,7 +641,7 @@ pub const GrpcServer = struct {
 
         while (queue.pop()) |request| {
             const message = request.message();
-            defer reader_ctx.release(request.buffer);
+            defer reader_ctx.release(request);
 
             const compression_alg = compression.Compression.Algorithm.none;
             const decompressed = try self.compression.decompress(message, compression_alg);
@@ -903,11 +903,17 @@ const ConnReader = struct {
     /// back by whoever drops the bytes.
     buffered: std.atomic.Value(usize) = .init(0),
 
-    /// A stream is finished: free its body and give back its bytes and its
-    /// active-stream slot. Called from either thread.
-    fn release(self: *ConnReader, buffer: []u8) void {
-        _ = self.buffered.fetchSub(buffer.len, .release);
-        self.server.allocator.free(buffer);
+    /// A call is finished: free its body and give back its bytes and its
+    /// stream. Called from either thread.
+    fn release(self: *ConnReader, request: PendingRequest) void {
+        _ = self.buffered.fetchSub(request.buffer.len, .release);
+        self.server.allocator.free(request.buffer);
+        self.streamEnded(request.stream_id);
+    }
+
+    /// Give back the stream's flow-control state and active-stream slot.
+    fn streamEnded(self: *ConnReader, stream_id: u31) void {
+        self.trans.untrackStream(stream_id);
         self.connection.streamEnded();
     }
 
@@ -916,7 +922,7 @@ const ConnReader = struct {
     fn endCalls(self: *ConnReader) u31 {
         var end = self.queue.close();
         defer end.dropped.deinit(self.queue.allocator);
-        for (end.dropped.items) |request| self.release(request.buffer);
+        for (end.dropped.items) |request| self.release(request);
         return end.last_taken;
     }
 
@@ -1241,11 +1247,11 @@ fn closeStream(ctx: *ConnReader, state: *ReaderState, sid: u31, code: u32, clien
 
 /// Forget an open stream and give back what it held.
 fn dropStream(ctx: *ConnReader, state: *ReaderState, sid: u31) void {
-    if (state.pending_bodies.remove(sid)) ctx.connection.streamEnded();
+    if (state.pending_bodies.remove(sid)) ctx.streamEnded(sid);
     const kv = state.open.fetchRemove(sid) orelse return;
     var st = kv.value;
     discardBody(ctx, &st);
-    ctx.connection.streamEnded();
+    ctx.streamEnded(sid);
 }
 
 fn discardBody(ctx: *ConnReader, st: *OpenStream) void {
@@ -1459,7 +1465,11 @@ fn handleFrame(
             // not used.
             st.req.method_len = @min(info.path.len, st.req.method_buf.len);
             @memcpy(st.req.method_buf[0..st.req.method_len], info.path[0..st.req.method_len]);
-            try open.put(sid, st);
+            try trans.trackStream(sid);
+            open.put(sid, st) catch |err| {
+                trans.untrackStream(sid);
+                return err;
+            };
             _ = ctx.connection.active_streams.fetchAdd(1, .acq_rel);
             if (end_stream) return finishStream(ctx, state, sid);
             return null;
@@ -1555,7 +1565,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
     if (done.is_grpc and isOneMessage(done.body.items)) {
         errdefer {
             discardBody(ctx, &done);
-            ctx.connection.streamEnded();
+            ctx.streamEnded(sid);
         }
         done.req.buffer = try done.body.toOwnedSlice(ctx.server.allocator);
         enqueue(ctx, done.req);
@@ -1578,7 +1588,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
         flushPendingBodies(ctx, state);
         return null;
     }
-    ctx.connection.streamEnded();
+    ctx.streamEnded(sid);
     return null;
 }
 
@@ -1617,7 +1627,7 @@ fn flushPendingBodies(ctx: *ConnReader, state: *ReaderState) void {
     }
     for (finished[0..n_finished]) |sid| {
         _ = state.pending_bodies.remove(sid);
-        ctx.connection.streamEnded();
+        ctx.streamEnded(sid);
     }
 }
 
@@ -1634,5 +1644,5 @@ fn enqueue(ctx: *ConnReader, request: PendingRequest) void {
         GRPC_STATUS_RESOURCE_EXHAUSTED,
         "server request queue full",
     ) catch {};
-    ctx.release(request.buffer);
+    ctx.release(request);
 }
