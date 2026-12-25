@@ -783,6 +783,8 @@ pub const MAX_PENDING_REQUESTS: usize = 64;
 const GRPC_STATUS_RESOURCE_EXHAUSTED: u8 = 8;
 /// gRPC status 12 — UNIMPLEMENTED.
 const GRPC_STATUS_UNIMPLEMENTED: u8 = 12;
+/// gRPC status 13 — INTERNAL.
+const GRPC_STATUS_INTERNAL: u8 = 13;
 /// gRPC status 16 — UNAUTHENTICATED.
 const GRPC_STATUS_UNAUTHENTICATED: u8 = 16;
 
@@ -968,10 +970,6 @@ fn connectionReader(ctx: *ConnReader) void {
         error.TlsHandshakeFailed,
         error.TlsNotInitialized,
         => std.log.warn("TLS connection error; closing: {}", .{err}),
-        error.MessageTooLarge => std.log.warn(
-            "closing connection: inbound gRPC message exceeded max_recv_message_bytes",
-            .{},
-        ),
         error.ProtocolError, error.HeaderBlockTooLarge => std.log.warn(
             "closing connection: HTTP/2 protocol violation",
             .{},
@@ -1318,9 +1316,9 @@ fn refuseAtHeaders(server: *GrpcServer, info: RequestInfo) ?Refusal {
 }
 
 /// Add DATA to its stream's body. The call is refused when it brings a second
-/// message or when the connection holds too many bytes already.
+/// message, when its message is too large or cannot be read, or when the
+/// connection holds too many bytes already.
 fn receiveBody(ctx: *ConnReader, st: *OpenStream, data: []const u8) !?Refusal {
-    const trans = ctx.trans;
     const sid = st.req.stream_id;
     if (ctx.buffered.load(.acquire) + data.len > ctx.server.max_conn_buffered_bytes) {
         std.log.warn("connection holds too many request bytes; refusing stream {d}", .{sid});
@@ -1331,13 +1329,11 @@ fn receiveBody(ctx: *ConnReader, st: *OpenStream, data: []const u8) !?Refusal {
     if (st.body.items.len < 5) return null;
 
     const prefix = transport.decodeGrpcPrefix(st.body.items) catch
-        return transport.TransportError.Http2Error;
+        return .{ .status = GRPC_STATUS_INTERNAL, .message = "invalid message flags" };
     // NEW-1 (#43): the declared length bounds the buffer, so check it before
     // taking any more of the message.
-    transport.Transport.checkRecvMessageSize(prefix.msg_len, trans.max_recv_message_bytes) catch |err| {
-        trans.writeRstStream(sid, transport.HTTP2_ERROR_FLOW_CONTROL_ERROR);
-        return err;
-    };
+    transport.Transport.checkRecvMessageSize(prefix.msg_len, ctx.trans.max_recv_message_bytes) catch
+        return .{ .status = GRPC_STATUS_RESOURCE_EXHAUSTED, .message = "message too large" };
     if (st.body.items.len > 5 + @as(usize, prefix.msg_len))
         return .{ .status = GRPC_STATUS_UNIMPLEMENTED, .message = "a call takes one request message" };
     return null;
@@ -1584,7 +1580,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
     // for flow-control credit, so the reader stays responsive.
     if (done.is_grpc) {
         const why = if (had_bytes) "request ended inside a message" else "request ended without a message";
-        ctx.trans.endStreamWithStatus(sid, 13, why) catch {};
+        ctx.trans.endStreamWithStatus(sid, GRPC_STATUS_INTERNAL, why) catch {};
     } else if (done.is_head) {
         ctx.trans.writeUnsupportedMediaTypeHeaders(sid, true) catch {};
     } else {
