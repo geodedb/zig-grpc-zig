@@ -92,9 +92,10 @@ pub const Handler = struct {
 ///     the stream being served.
 ///
 /// TEARDOWN is deterministic: the reader exits on EOF/error/GOAWAY and
-/// closes the queue (carrying any fatal error); the handler drains what is
-/// already queued, leaves the loop, shuts the socket down and JOINS the
-/// reader before `Transport.deinit()` closes the fd. `GrpcServer.deinit` ends
+/// closes the queue (carrying any fatal error), dropping the calls that wait:
+/// they are not run. The handler finishes the call it is serving, leaves the
+/// loop, shuts the socket down and JOINS the reader before
+/// `Transport.deinit()` closes the fd. `GrpcServer.deinit` ends
 /// the open connections and joins their threads (`connections.zig`).
 pub const GrpcServer = struct {
     allocator: std.mem.Allocator,
@@ -405,7 +406,8 @@ pub const GrpcServer = struct {
 
     /// Stop accepting, end the open connections and wait for their threads,
     /// then release everything. A handler that is running is waited for, so
-    /// what handlers use must stay valid until this returns.
+    /// what handlers use must stay valid until this returns; calls that wait
+    /// for their connection's handler are not started.
     pub fn deinit(self: *GrpcServer) void {
         self.stop();
         while (self.accepting.load(.acquire) != 0)
@@ -603,6 +605,7 @@ pub const GrpcServer = struct {
         defer queue.deinit();
 
         var reader_ctx = ConnReader{ .server = self, .trans = &trans, .queue = &queue, .connection = connection };
+        trans.before_goaway = .{ .ctx = &reader_ctx, .run = ConnReader.beforeGoaway };
         // Same stack sizing rationale as the connection thread (GAP-0018):
         // the reader is the thread that allocates frame payloads, so it is
         // the one that runs a capturing allocator's DWARF self-unwinder.
@@ -738,7 +741,8 @@ pub const GrpcServer = struct {
             }
         }
 
-        // The reader closed the queue. A fatal (non peer-disconnect) frame
+        // The reader closed the queue. Its GOAWAY may still be on the way, so
+        // the socket stays open until it has ended (`fatalError` waits). A fatal (non peer-disconnect) frame
         // error is propagated exactly as the pre-split `readMessage` loop
         // propagated it, so `connectionThread` still counts it in
         // `conn_error_count`.
@@ -799,7 +803,7 @@ const PendingRequest = struct {
 /// Bounded FIFO handoff between a connection's reader thread (single
 /// producer) and its handler thread (single consumer).
 ///
-/// `mutex` guards `items`, `closed` and `fatal`; `cond` wakes the consumer.
+/// `mutex` guards everything but `allocator`; `cond` wakes the consumer.
 /// `close` is idempotent and always broadcasts, so the consumer can never
 /// be left parked after the reader exits.
 const RequestQueue = struct {
@@ -810,6 +814,10 @@ const RequestQueue = struct {
     items: std.ArrayList(PendingRequest) = .empty,
     closed: bool = false,
     fatal: ?anyerror = null,
+    /// The producer has ended; `fatal` is final.
+    ended: bool = false,
+    /// Highest stream id the consumer was given.
+    last_taken: u31 = 0,
 
     /// Free anything still queued. Call only after the reader thread has
     /// been joined.
@@ -832,32 +840,49 @@ const RequestQueue = struct {
     }
 
     /// Consumer side. Blocks until a request is available; returns null once
-    /// the queue is closed AND drained. The caller owns `buffer`.
+    /// the queue is closed. The caller owns `buffer`.
     fn pop(self: *RequestQueue) ?PendingRequest {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (true) {
-            if (self.items.items.len > 0) return self.items.orderedRemove(0);
             if (self.closed) return null;
+            if (self.items.items.len > 0) {
+                const request = self.items.orderedRemove(0);
+                self.last_taken = @max(self.last_taken, request.stream_id);
+                return request;
+            }
             self.cond.waitUncancelable(self.io, &self.mutex);
         }
     }
 
-    /// Close the queue, recording an optional fatal error for the consumer
-    /// to propagate. Idempotent; the first error recorded wins.
-    fn close(self: *RequestQueue, err: ?anyerror) void {
+    /// Close the queue: `pop` hands out nothing from now on. `last_taken` is
+    /// final then, and the requests that were waiting are never run; the
+    /// caller gives them back. Idempotent.
+    fn close(self: *RequestQueue) struct { last_taken: u31, dropped: std.ArrayList(PendingRequest) } {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (!self.closed) {
-            self.closed = true;
-            self.fatal = err;
-        }
+        self.closed = true;
+        const dropped = self.items;
+        self.items = .empty;
+        self.cond.broadcast(self.io);
+        return .{ .last_taken = self.last_taken, .dropped = dropped };
+    }
+
+    /// The producer ends, with an optional error for the consumer.
+    fn end(self: *RequestQueue, err: ?anyerror) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.ended = true;
+        self.fatal = err;
         self.cond.broadcast(self.io);
     }
 
+    /// The producer's error. Waits for its end, which follows `close`: until
+    /// then it may be writing the GOAWAY.
     fn fatalError(self: *RequestQueue) ?anyerror {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        while (!self.ended) self.cond.waitUncancelable(self.io, &self.mutex);
         return self.fatal;
     }
 };
@@ -884,6 +909,22 @@ const ConnReader = struct {
         _ = self.buffered.fetchSub(buffer.len, .release);
         self.server.allocator.free(buffer);
         self.connection.streamEnded();
+    }
+
+    /// Start no more calls and drop those that wait. Returns the highest
+    /// stream id a handler was given. Reader thread only.
+    fn endCalls(self: *ConnReader) u31 {
+        var end = self.queue.close();
+        defer end.dropped.deinit(self.queue.allocator);
+        for (end.dropped.items) |request| self.release(request.buffer);
+        return end.last_taken;
+    }
+
+    /// `Transport.before_goaway`: a client may repeat the calls above the id
+    /// that a GOAWAY names, so none of them may start any more.
+    fn beforeGoaway(ctx: *anyopaque) u31 {
+        const self: *ConnReader = @ptrCast(@alignCast(ctx));
+        return self.endCalls();
     }
 };
 
@@ -922,9 +963,12 @@ fn connectionReader(ctx: *ConnReader) void {
         ),
         else => fatal = err,
     };
+    // Nobody is left to answer: calls that wait are not started. This comes
+    // before `markPeerGone`, which lets a parked handler go on to the next.
+    _ = ctx.endCalls();
+    ctx.queue.end(fatal);
     // SONNY-1568: the reader owns the read side of the socket, so its exit
-    // is this connection's death certificate. Publish that BEFORE closing
-    // the queue.
+    // is this connection's death certificate. Publish that as well.
     //
     // Closing the queue only wakes a handler blocked in `RequestQueue.pop`.
     // A handler that is mid-response is instead parked in
@@ -935,7 +979,6 @@ fn connectionReader(ctx: *ConnReader) void {
     // until it did. `markPeerGone` sets the flag under `flow_mutex` and
     // wakes every credit waiter, which returns `error.PeerGone` at once.
     ctx.trans.markPeerGone();
-    ctx.queue.close(fatal);
 }
 
 /// Per-stream reader state for a stream the client has opened and not yet

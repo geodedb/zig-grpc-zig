@@ -231,7 +231,8 @@ pub const GrpcClient = struct {
     /// Unary RPC: returns the response message, owned by the caller. A status
     /// other than OK is one of `StatusError`. `error.GoAway` means that the
     /// server has not processed the call, so it can be repeated on another
-    /// connection.
+    /// connection. Servers of this library up to 0.1.17 can name a last
+    /// stream id that is too low: with those a repeated call may run twice.
     pub fn call(self: *GrpcClient, method_path: []const u8, request: []const u8, compression_alg: compression.Compression.Algorithm) ![]u8 {
         // Observability seam (Task 1.5). gRPC IS HTTP/2, so we use the
         // otel HTTP helper directly with a synthesized URL. The seam is

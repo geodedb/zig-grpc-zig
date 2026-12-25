@@ -299,6 +299,8 @@ pub const ClientMux = struct {
 
     /// Issue a unary RPC. `error.GoAway` means that the server has not
     /// processed the call, so it can be repeated on another connection.
+    /// Servers of this library up to 0.1.17 can name a last stream id that is
+    /// too low: with those a repeated call may run twice.
     /// Thread-safe — multiple threads can call this
     /// concurrently on the same `ClientMux`. Each call gets a fresh stream
     /// id and waits on its own completion slot.

@@ -111,7 +111,9 @@ pub const Client = struct {
     stream: net.Stream,
     decoder: hpack.Decoder,
     responses: std.AutoHashMapUnmanaged(u31, Response) = .empty,
+    /// Error code and last stream id of the server's GOAWAY.
     goaway: ?u32 = null,
+    goaway_last: ?u31 = null,
     /// Send credit the peer granted, connection wide and per stream.
     conn_credit: i64 = 65535,
     stream_credit: std.AutoHashMapUnmanaged(u31, i64) = .empty,
@@ -255,7 +257,10 @@ pub const Client = struct {
                 if (f.flags & FF.END_STREAM != 0) r.ended = true;
             },
             @intFromEnum(FT.RST_STREAM) => (try self.response(f.stream_id)).rst = std.mem.readInt(u32, f.payload[0..4], .big),
-            @intFromEnum(FT.GOAWAY) => self.goaway = std.mem.readInt(u32, f.payload[4..8], .big),
+            @intFromEnum(FT.GOAWAY) => {
+                self.goaway_last = @truncate(std.mem.readInt(u32, f.payload[0..4], .big));
+                self.goaway = std.mem.readInt(u32, f.payload[4..8], .big);
+            },
             @intFromEnum(FT.PING) => if (f.flags & 1 != 0) {
                 self.ping_acks += 1;
             },
