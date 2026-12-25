@@ -1714,6 +1714,18 @@ pub const Transport = struct {
         self.wakeFlowWaiters();
     }
 
+    /// Write DATA for which credit was reserved, unless its stream was reset
+    /// meanwhile. The credit then goes back.
+    pub fn writeReserved(self: *Transport, flags: u8, stream_id: u31, bytes: []const u8) !void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.isStreamReset(stream_id)) {
+            self.returnSendCredit(stream_id, @intCast(bytes.len));
+            return error.StreamReset;
+        }
+        try self.writeFrameLocked(.DATA, flags, stream_id, bytes);
+    }
+
     /// Write HEADERS of a response unless its stream was reset.
     fn writeResponseHeaders(self: *Transport, flags: u8, stream_id: u31, block: []const u8) !void {
         self.write_mutex.lockUncancelable(self.io);

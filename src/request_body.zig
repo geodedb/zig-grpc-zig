@@ -11,6 +11,7 @@
 //! response later (`Transport.pending`).
 
 const std = @import("std");
+const client_flow = @import("client_flow.zig");
 const compat = @import("compat.zig");
 const FrameType = @import("http2/frame.zig").FrameType;
 const FrameFlags = @import("http2/frame.zig").FrameFlags;
@@ -47,7 +48,7 @@ pub fn send(transport: *Transport, stream_id: u31, bytes: []const u8, reader: Re
             .caller => try reserveReading(transport, stream_id, wanted, limit) orelse return,
         };
         const flags: u8 = if (granted == rest.len) FrameFlags.END_STREAM else 0;
-        try transport.writeFrame(.DATA, flags, stream_id, rest[0..granted]);
+        try transport.writeReserved(flags, stream_id, rest[0..granted]);
         rest = rest[granted..];
     }
 }
@@ -98,9 +99,13 @@ fn takeFrame(transport: *Transport, stream_id: u31) !bool {
     defer if (!keep) transport.allocator.free(frame.payload);
     const is_ack = frame.flags & 0x1 != 0;
     switch (frame.frame_type) {
-        @intFromEnum(FrameType.WINDOW_UPDATE) => transport.processWindowUpdate(frame.stream_id, frame.payload),
+        @intFromEnum(FrameType.WINDOW_UPDATE) => if (try client_flow.windowUpdate(transport, frame)) |fault| {
+            if (frame.stream_id != stream_id) return false;
+            client_flow.resetFor(transport, stream_id, fault);
+            return error.StreamReset;
+        },
         @intFromEnum(FrameType.SETTINGS) => if (!is_ack) {
-            transport.applyPeerSettings(frame.payload);
+            try client_flow.settings(transport, frame.payload);
             try transport.writeFrame(.SETTINGS, 0x1, 0, &.{});
         },
         @intFromEnum(FrameType.PING) => if (!is_ack) try transport.writeFrame(.PING, 0x1, 0, frame.payload[0..@min(frame.payload.len, 8)]),

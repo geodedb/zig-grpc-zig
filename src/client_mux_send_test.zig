@@ -238,3 +238,25 @@ test "large and small calls of many threads keep their messages" {
     try server.finish();
     try testing.expectEqual(0, failures.load(.monotonic));
 }
+
+test "a frame whose stream has ended before it is written is not sent" {
+    var server: support.ScriptedServer = undefined;
+    try server.start(expectNoData, .{ .conn_window_increment = 0 });
+    {
+        const mux = try ClientMux.init(testing.allocator, testing.io, "127.0.0.1", server.port());
+        defer mux.deinit();
+        const trans = &mux.transport;
+        const before = trans.conn_send_window;
+        try testing.expectEqual(10, trans.tryReserveSendCredit(second, 10));
+        try testing.expectEqual(before - 10, trans.conn_send_window);
+        trans.markStreamReset(second);
+        try testing.expectError(error.StreamReset, trans.writeReserved(0, second, "0123456789"));
+        try testing.expectEqual(before, trans.conn_send_window);
+    }
+    try server.finish();
+}
+
+fn expectNoData(c: *Client) !void {
+    c.awaitClose() catch {};
+    try testing.expectEqual(0, (try c.response(second)).data.items.len);
+}

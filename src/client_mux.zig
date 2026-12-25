@@ -10,6 +10,7 @@
 //! N concurrent in-flight RPCs on a single connection.
 
 const std = @import("std");
+const client_flow = @import("client_flow.zig");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
 const auth = @import("features/auth.zig");
@@ -58,6 +59,10 @@ pub const StreamSlot = struct {
     err: ?anyerror = null,
     /// `err` is that of the connection.
     connection_lost: bool = false,
+    /// The request is complete.
+    sent: bool = false,
+    /// Why the call has to reset its stream.
+    fault: ?client_flow.Fault = null,
     mutex: std.Io.Mutex = .init,
     cond: Signal = .{},
 
@@ -408,13 +413,21 @@ pub const ClientMux = struct {
         // `wakeCall` may have come before the transport knew the stream.
         if (!self.hasEnded(slot)) {
             const result = self.transport.finishRequest(sid, request, .other_thread);
-            if (result) |_| return else |err| if (!self.hasEnded(slot) or slot.connection_lost) return err;
+            if (result) |_| self.noteSent(slot) else |err| if (!self.hasEnded(slot) or slot.connection_lost) return err;
         }
+        if (slot.fault) |fault| return client_flow.resetFor(&self.transport, sid, fault);
+        if (slot.sent) return;
         if (slot.err) |err| {
             if (err == error.StreamReset or err == error.GoAway or slot.connection_lost) return;
         }
         // For the server the stream is still open.
         self.transport.writeRstStream(sid, transport.HTTP2_ERROR_CANCEL);
+    }
+
+    fn noteSent(self: *ClientMux, slot: *StreamSlot) void {
+        slot.mutex.lockUncancelable(self.io);
+        defer slot.mutex.unlock(self.io);
+        slot.sent = true;
     }
 
     /// If so, the reader thread does not touch the slot any more.
@@ -441,6 +454,22 @@ pub const ClientMux = struct {
             }
             slot.cond.wait(self.io, &slot.mutex, deadline);
         }
+    }
+
+    /// End a call that is still sending because of a `fault` of the server.
+    /// The call itself sends the RST_STREAM, before it returns.
+    fn endStream(self: *ClientMux, sid: u31, fault: client_flow.Fault) void {
+        // streams_mutex -> slot.mutex, see the .DATA arm of `readerLoop`.
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        const slot = self.streams.get(sid) orelse return;
+        slot.mutex.lockUncancelable(self.io);
+        defer slot.mutex.unlock(self.io);
+        if (slot.end_stream or slot.sent) return;
+        slot.err = error.StreamReset;
+        slot.fault = fault;
+        slot.end_stream = true;
+        self.wakeCall(sid, slot);
     }
 
     /// Take in the header block that starts with `frame`. An error ends the
@@ -547,8 +576,11 @@ fn readerLoop(self: *ClientMux) void {
                 if (!is_ack) {
                     // Apply peer settings (INITIAL_WINDOW_SIZE,
                     // MAX_FRAME_SIZE, etc.) before ACKing.
-                    self.transport.applyPeerSettings(payload);
-                    self.allocator.free(payload);
+                    defer self.allocator.free(payload);
+                    client_flow.settings(&self.transport, payload) catch |err| {
+                        self.broadcastError(err);
+                        return;
+                    };
                     self.transport.writeFrame(.SETTINGS, 0x1, 0, &.{}) catch |err| {
                         self.broadcastError(err);
                         return;
@@ -561,8 +593,12 @@ fn readerLoop(self: *ClientMux) void {
                 // Credit the relevant send-window so the per-call
                 // writers in callWithMetadata can wake up and continue
                 // emitting DATA (NW-3).
-                self.transport.processWindowUpdate(sid, payload);
-                self.allocator.free(payload);
+                defer self.allocator.free(payload);
+                const fault = client_flow.windowUpdate(&self.transport, frame) catch |err| {
+                    self.broadcastError(err);
+                    return;
+                };
+                if (fault) |f| self.endStream(sid, f);
             },
             .PING => {
                 const is_ack = (flags & 0x1) != 0;
