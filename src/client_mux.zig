@@ -331,7 +331,12 @@ fn readerLoop(self: *ClientMux) void {
         const FT = http2.frame.FrameType;
         const FF = http2.frame.FrameFlags;
 
-        switch (@as(FT, @enumFromInt(ftype))) {
+        // Frames of unknown types are ignored (RFC 7540 §4.1).
+        const known_type = std.enums.fromInt(FT, ftype) orelse {
+            self.allocator.free(payload);
+            continue;
+        };
+        switch (known_type) {
             .DATA => {
                 const end = (flags & FF.END_STREAM) != 0;
                 const data_len: u32 = @intCast(payload.len);

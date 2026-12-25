@@ -283,3 +283,65 @@ pub fn grpcMessage(a: std.mem.Allocator, message: []const u8) ![]u8 {
     @memcpy(out[5..], message);
     return out;
 }
+
+/// A scripted server for client tests: accepts one connection, answers the
+/// HTTP/2 handshake and runs `script` on a thread of its own.
+pub const ScriptedServer = struct {
+    pub const Script = *const fn (*Client) anyerror!void;
+    pub const Options = struct {
+        /// SETTINGS payload of the server.
+        settings: []const u8 = "",
+        /// Extra connection window granted in the handshake.
+        conn_window_increment: u32 = 1 << 20,
+    };
+
+    listener: net.Server,
+    script: Script,
+    options: Options,
+    thread: std.Thread = undefined,
+    result: anyerror!void = {},
+
+    pub fn start(self: *ScriptedServer, script: Script, options: Options) !void {
+        const address = try net.IpAddress.parse("127.0.0.1", 0);
+        self.* = .{
+            .listener = try address.listen(testing.io, .{ .reuse_address = true }),
+            .script = script,
+            .options = options,
+        };
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    pub fn port(self: *ScriptedServer) u16 {
+        return self.listener.socket.address.getPort();
+    }
+
+    /// Wait for the script and return its result.
+    pub fn finish(self: *ScriptedServer) !void {
+        self.thread.join();
+        self.listener.deinit(testing.io);
+        return self.result;
+    }
+
+    fn run(self: *ScriptedServer) void {
+        self.result = self.serve();
+    }
+
+    fn serve(self: *ScriptedServer) !void {
+        var c = Client{
+            .a = testing.allocator,
+            .io = testing.io,
+            .stream = try self.listener.accept(testing.io),
+            .decoder = hpack.Decoder.init(testing.allocator),
+        };
+        defer c.deinit();
+        var preface: [transport.HTTP2_PREFACE.len]u8 = undefined;
+        try c.readExact(&preface);
+        try testing.expectEqualStrings(transport.HTTP2_PREFACE, &preface);
+        try c.frame(.SETTINGS, 0, 0, self.options.settings);
+        try c.frame(.SETTINGS, 1, 0, "");
+        if (self.options.conn_window_increment > 0) try c.windowUpdate(0, self.options.conn_window_increment);
+        try self.script(&c);
+        // Leave the socket open until the client is done with it.
+        c.awaitClose() catch {};
+    }
+};

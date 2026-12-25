@@ -50,15 +50,17 @@ pub const Frame = struct {
     }
 
     pub fn decode(reader: anytype, allocator: std.mem.Allocator) !Frame {
-        var frame = try Frame.init(allocator);
-        frame.length = try reader.readInt(u24, .big);
-        frame.type = @enumFromInt(try reader.readInt(u8, .big));
-        frame.flags = try reader.readInt(u8, .big);
-        frame.stream_id = @intCast(try reader.readInt(u32, .big));
+        const length = try reader.readInt(u24, .big);
+        const frame_type = std.enums.fromInt(FrameType, try reader.readInt(u8, .big)) orelse
+            return error.UnknownFrameType;
+        const flags = try reader.readInt(u8, .big);
+        // The top bit is reserved and ignored (RFC 7540 §4.1).
+        const stream_id: u31 = @truncate(try reader.readInt(u32, .big));
 
-        frame.payload = try allocator.alloc(u8, frame.length);
-        _ = try reader.readAll(frame.payload);
+        const payload = try allocator.alloc(u8, length);
+        errdefer allocator.free(payload);
+        if (try reader.readAll(payload) != payload.len) return error.EndOfStream;
 
-        return frame;
+        return .{ .length = length, .type = frame_type, .flags = flags, .stream_id = stream_id, .payload = payload };
     }
 };

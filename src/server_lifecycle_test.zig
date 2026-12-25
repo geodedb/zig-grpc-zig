@@ -69,6 +69,10 @@ test "deinit ends the open connections and waits for their threads" {
 
     ts.deinit();
     for (&clients) |*c| try c.awaitClose();
+    // A joined thread can stay in /proc for a moment.
+    var tries: u32 = 0;
+    while (try threadCount() > before and tries < 200) : (tries += 1)
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
     try testing.expectEqual(before, try threadCount());
 }
 
