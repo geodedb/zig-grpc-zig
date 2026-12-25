@@ -299,3 +299,59 @@ test "a path longer than the server stores is not a known method" {
     try c.data(3, m, true);
     try testing.expectEqual(@as(?u8, 0), (try c.await(3)).status);
 }
+
+test "a call without a valid token is answered before its body" {
+    const s = try describeServer();
+    s.require_auth = true;
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    var signer = auth.Auth.init(c.a, support.TEST_SECRET);
+
+    try c.headers(1, "/A", &.{}, false);
+    try testing.expectEqual(@as(?u8, 16), (try c.await(1)).status);
+    try testing.expectEqual(transport.HTTP2_ERROR_NO_ERROR, try c.awaitReset(1));
+    try c.headers(3, "/A", &.{.{ "authorization", "not-a-token" }}, false);
+    try testing.expectEqual(@as(?u8, 16), (try c.await(3)).status);
+
+    // A token of any length the header limit allows is checked as a whole.
+    const token = try signer.generateToken("u" ** 1200, 3600);
+    defer c.a.free(token);
+    const m = try support.grpcMessage(c.a, "x");
+    defer c.a.free(m);
+    try c.headers(5, "/A", &.{.{ "authorization", token }}, false);
+    try c.data(5, m, true);
+    try testing.expectEqual(@as(?u8, 0), (try c.await(5)).status);
+}
+
+var block_gate: std.Io.Event = .unset;
+
+fn blockingHandler(request: []const u8, _: []const u8, trans: *transport.Transport, _: std.mem.Allocator) anyerror!void {
+    try block_gate.wait(trans.io);
+    try trans.writeMessage(request);
+}
+
+test "queued requests count for the connection's byte limit" {
+    const s = try describeServer();
+    s.max_conn_buffered_bytes = 40 * 1024;
+    try s.handlers.append(s.allocator, .{ .name = "/Block", .handler_fn = blockingHandler });
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    block_gate.reset();
+    defer block_gate.set(testing.io);
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "q" ** (16 * 1024 - 5));
+    defer c.a.free(m);
+
+    // One is being served, one is queued, the third is too much.
+    for ([_]u31{ 1, 3, 5 }) |sid| {
+        try c.headers(sid, "/Block", &.{}, false);
+        try c.data(sid, m, true);
+    }
+    try testing.expectEqual(@as(?u8, 8), (try c.await(5)).status);
+    block_gate.set(testing.io);
+    try testing.expectEqualStrings(m[5..], (try c.await(1)).message());
+    try testing.expectEqualStrings(m[5..], (try c.await(3)).message());
+}

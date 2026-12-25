@@ -55,7 +55,7 @@ pub const Handler = struct {
 ///   * the **handler thread** is the connection thread spawned by
 ///     `start()` (`connectionThread` -> `handleConnection`). After
 ///     spawning the reader it does nothing but pop requests off the queue
-///     and run the auth gate + dispatch + response writes, exactly as
+///     and run dispatch + response writes, exactly as
 ///     before. Requests are still served strictly one at a time per
 ///     connection, so handler-visible ordering is unchanged.
 ///
@@ -593,8 +593,8 @@ pub const GrpcServer = struct {
             // Observability seam (Task 1.5). One server span per inbound
             // request iteration. Status updates flow from the dispatch
             // outcome below: 0 (OK) on handler success, gRPC UNKNOWN (2)
-            // on handler error, UNAUTHENTICATED (16) on auth failure,
-            // UNIMPLEMENTED (12) on no-match. Comptime no-op when
+            // on handler error (the reader ends the span of a call that
+            // fails authorization), UNIMPLEMENTED (12) on no-match. Comptime no-op when
             // `-Dwith_otel=false`.
             var __obs_span = observability.startServerSpan(.{
                 .method = "POST",
@@ -613,36 +613,6 @@ pub const GrpcServer = struct {
             // out, the span ends with status 13 (gRPC INTERNAL) instead
             // of silently with no status attached.
             errdefer observability.endServerSpan(__obs_span, 13);
-
-            // Auth gate (closes GAP-0001 / #2). When `require_auth` is set
-            // we must verify the `authorization` header before dispatching;
-            // any failure produces a `grpc-status: 16` (UNAUTHENTICATED)
-            // trailer with `@errorName(err)` as the message and we skip
-            // dispatch entirely. Ordering is unchanged: the gate still runs
-            // before handler lookup and before any handler runs.
-            if (self.require_auth) {
-                const auth_value = request.authorization();
-                if (auth_value.len == 0) {
-                    std.log.warn("auth gate: missing 'authorization' for {s}", .{method});
-                    trans.endStreamWithStatus(stream_id, 16, "missing authorization") catch |err| {
-                        std.log.err("auth gate: failed to emit UNAUTHENTICATED trailer: {}", .{err});
-                    };
-                    observability.endServerSpan(__obs_span, 16); // gRPC UNAUTHENTICATED
-                    continue;
-                }
-                const claims = self.auth.verifyToken(auth_value) catch |err| {
-                    std.log.warn("auth gate: rejected {s}: {s}", .{ method, @errorName(err) });
-                    trans.endStreamWithStatus(stream_id, 16, @errorName(err)) catch |trailer_err| {
-                        std.log.err("auth gate: failed to emit UNAUTHENTICATED trailer: {}", .{trailer_err});
-                    };
-                    observability.endServerSpan(__obs_span, 16); // gRPC UNAUTHENTICATED
-                    continue;
-                };
-                // Free the duped subject — we don't surface it to handlers
-                // yet (future work). The successful auth implies the token
-                // claims are valid; tearing the slice down here is safe.
-                self.allocator.free(claims.sub);
-            }
 
             var matched: ?Handler = null;
             for (self.handlers.items) |h| {
@@ -714,6 +684,8 @@ pub const MAX_PENDING_REQUESTS: usize = 64;
 const GRPC_STATUS_RESOURCE_EXHAUSTED: u8 = 8;
 /// gRPC status 12 — UNIMPLEMENTED.
 const GRPC_STATUS_UNIMPLEMENTED: u8 = 12;
+/// gRPC status 16 — UNAUTHENTICATED.
+const GRPC_STATUS_UNAUTHENTICATED: u8 = 16;
 
 /// Longest `:path` a call can be dispatched by.
 const MAX_METHOD_BYTES = 256;
@@ -721,7 +693,7 @@ const MAX_METHOD_BYTES = 256;
 /// One fully-assembled inbound request, handed from a connection's reader
 /// thread to its handler thread.
 ///
-/// `method` / `authorization` are snapshotted (by value) at HEADERS-parse
+/// `method` is snapshotted (by value) at HEADERS-parse
 /// time rather than read back from the `Transport` at dispatch time: the
 /// reader may already have parsed a later request's HEADERS by then, which
 /// would make `Transport.lastMethod()` describe the wrong request.
@@ -729,8 +701,6 @@ const PendingRequest = struct {
     stream_id: u31,
     method_buf: [MAX_METHOD_BYTES]u8 = .{0} ** MAX_METHOD_BYTES,
     method_len: usize = 0,
-    auth_buf: [1024]u8 = .{0} ** 1024,
-    auth_len: usize = 0,
     /// The stream's body: exactly one gRPC message with its 5-byte prefix.
     /// Whoever takes the request off the queue gives it back with
     /// `ConnReader.release`.
@@ -743,10 +713,6 @@ const PendingRequest = struct {
 
     fn method(self: *const PendingRequest) []const u8 {
         return self.method_buf[0..self.method_len];
-    }
-
-    fn authorization(self: *const PendingRequest) []const u8 {
-        return self.auth_buf[0..self.auth_len];
     }
 };
 
@@ -1177,9 +1143,33 @@ fn refuse(ctx: *ConnReader, state: *ReaderState, sid: u31, refusal: Refusal, end
     try closeStream(ctx, state, sid, transport.HTTP2_ERROR_NO_ERROR, true);
 }
 
+/// The auth gate (GAP-0001 / #2): why the call's token does not authorize it,
+/// or null when it does.
+fn rejectToken(server: *GrpcServer, info: RequestInfo) ?[]const u8 {
+    if (info.authorization.len == 0) {
+        std.log.warn("auth gate: missing 'authorization' for {s}", .{info.path});
+        return "missing authorization";
+    }
+    const claims = server.auth.verifyToken(info.authorization) catch |err| {
+        std.log.warn("auth gate: rejected {s}: {s}", .{ info.path, @errorName(err) });
+        return @errorName(err);
+    };
+    // The subject is not passed to handlers.
+    server.allocator.free(claims.sub);
+    return null;
+}
+
 /// Check a new call before any of its body is taken.
-fn refuseAtHeaders(info: RequestInfo) ?Refusal {
+fn refuseAtHeaders(server: *GrpcServer, info: RequestInfo) ?Refusal {
     if (!info.is_grpc) return null;
+    if (server.require_auth) {
+        if (rejectToken(server, info)) |why| {
+            const span = observability.startServerSpan(.{ .method = "POST", .route = info.path, .url = info.path });
+            defer span.end(null);
+            observability.endServerSpan(span, GRPC_STATUS_UNAUTHENTICATED);
+            return .{ .status = GRPC_STATUS_UNAUTHENTICATED, .message = why };
+        }
+    }
     if (info.path.len > MAX_METHOD_BYTES)
         return .{ .status = GRPC_STATUS_UNIMPLEMENTED, .message = "method not found" };
     return null;
@@ -1327,7 +1317,7 @@ fn handleFrame(
             if (ctx.active_streams.load(.acquire) >= transport.ADVERTISED_MAX_CONCURRENT_STREAMS)
                 return streamFault(transport.HTTP2_ERROR_REFUSED_STREAM);
 
-            if (refuseAtHeaders(info)) |refusal| {
+            if (refuseAtHeaders(self, info)) |refusal| {
                 try refuse(ctx, state, sid, refusal, end_stream);
                 return null;
             }
@@ -1342,8 +1332,6 @@ fn handleFrame(
             // not used.
             st.req.method_len = @min(info.path.len, st.req.method_buf.len);
             @memcpy(st.req.method_buf[0..st.req.method_len], info.path[0..st.req.method_len]);
-            st.req.auth_len = @min(info.authorization.len, st.req.auth_buf.len);
-            @memcpy(st.req.auth_buf[0..st.req.auth_len], info.authorization[0..st.req.auth_len]);
             try open.put(sid, st);
             _ = ctx.active_streams.fetchAdd(1, .acq_rel);
             if (end_stream) return finishStream(ctx, state, sid);
