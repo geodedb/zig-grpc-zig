@@ -108,6 +108,9 @@ pub const GrpcClient = struct {
         metadata: ?*const std.StringHashMapUnmanaged([]const u8),
     ) !void {
         if (self.broken) |err| return err;
+        defer if (self.transport.goaway_received and self.broken == null) {
+            self.broken = error.GoAway;
+        };
         if (self.call_timeout_ns > 0 and self.transport.tls_io != null) return error.DeadlineUnsupported;
         if (self.call_timeout_ns > 0)
             self.transport.read_deadline_ns = compat.nanoTimestamp() + self.call_timeout_ns;
@@ -120,6 +123,7 @@ pub const GrpcClient = struct {
             // These concern the call only.
             error.FlowControlTimeout,
             error.DeadlineUnsupported,
+            error.GoAway,
             error.StreamReset,
             error.MethodPathTooLong,
             error.AuthorityTooLong,

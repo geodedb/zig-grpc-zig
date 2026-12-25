@@ -528,6 +528,9 @@ pub const Transport = struct {
     pending: std.ArrayList(RawFrame) = .empty,
     pending_next: usize = 0,
     pending_bytes: usize = 0,
+    /// A GOAWAY arrived while a request was being sent by that thread. No
+    /// other stream may be opened.
+    goaway_received: bool = false,
 
     /// Most bytes given to the socket at once, so that `write_since_ms` tells
     /// a slow peer from one that has stopped reading.

@@ -17,7 +17,6 @@ const FrameType = @import("http2/frame.zig").FrameType;
 const FrameFlags = @import("http2/frame.zig").FrameFlags;
 const transport_mod = @import("transport.zig");
 const Transport = transport_mod.Transport;
-const TransportError = transport_mod.TransportError;
 const SendLimit = @import("send_limit.zig").SendLimit;
 
 /// Who reads from the connection while a request is being sent.
@@ -110,7 +109,7 @@ fn takeFrame(transport: *Transport, stream_id: u31) !bool {
         },
         @intFromEnum(FrameType.PING) => if (!is_ack) try transport.writeFrame(.PING, 0x1, 0, frame.payload[0..@min(frame.payload.len, 8)]),
         @intFromEnum(FrameType.RST_STREAM) => if (frame.stream_id == stream_id) return error.StreamReset,
-        @intFromEnum(FrameType.GOAWAY) => if (!survivesGoaway(stream_id, frame.payload)) return TransportError.ConnectionClosed,
+        @intFromEnum(FrameType.GOAWAY) => try takeGoaway(transport, stream_id, frame.payload),
         @intFromEnum(FrameType.DATA), @intFromEnum(FrameType.HEADERS), @intFromEnum(FrameType.CONTINUATION) => {
             try transport.keepForReader(frame);
             keep = true;
@@ -123,11 +122,11 @@ fn takeFrame(transport: *Transport, stream_id: u31) !bool {
     return false;
 }
 
-/// After a graceful GOAWAY the peer still answers the streams up to the one
-/// that it names (§6.8).
-fn survivesGoaway(stream_id: u31, payload: []const u8) bool {
-    if (payload.len < 8) return false;
+/// The peer still answers the streams up to the one that it names (§6.8). The
+/// others were not processed, and the call can be repeated elsewhere.
+fn takeGoaway(transport: *Transport, stream_id: u31, payload: []const u8) error{ GoAway, ProtocolError }!void {
+    if (payload.len < 8) return error.ProtocolError;
+    transport.goaway_received = true;
     const last_stream_id = std.mem.readInt(u32, payload[0..4], .big) & 0x7fff_ffff;
-    const error_code = std.mem.readInt(u32, payload[4..8], .big);
-    return error_code == transport_mod.HTTP2_ERROR_NO_ERROR and stream_id <= last_stream_id;
+    if (stream_id > last_stream_id) return error.GoAway;
 }

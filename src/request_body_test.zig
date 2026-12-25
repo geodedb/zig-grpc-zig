@@ -34,9 +34,9 @@ const Behavior = enum {
     settings,
     /// Wait for the answer to a PING before the credit.
     ping,
-    /// A graceful GOAWAY lets the call go on, one with an error ends it.
+    /// GOAWAY lets a call that it includes go on, until the connection ends.
     goaway,
-    goaway_error,
+    goaway_close,
     reset,
     /// End the stream without having read the request.
     refuse,
@@ -164,7 +164,10 @@ const Collector = struct {
                 try self.write(GOAWAY, 0, 0, "\x7f\xff\xff\xff" ++ "\x00\x00\x00\x00");
                 try self.credit(stream_id, 65535, 65535);
             },
-            .goaway_error => try self.write(GOAWAY, 0, 0, "\x7f\xff\xff\xff" ++ "\x00\x00\x00\x0b"),
+            .goaway_close => {
+                try self.write(GOAWAY, 0, 0, "\x7f\xff\xff\xff" ++ "\x00\x00\x00\x0b");
+                return error.Closed;
+            },
             .reset => try self.write(RST_STREAM, 0, stream_id, "\x00\x00\x00\x08"),
             .refuse => {
                 try self.write(HEADERS, 5, stream_id, "\x88" ++ "\x40\x0bgrpc-status\x018");
@@ -297,7 +300,7 @@ test "a request that waits for credit ends with its stream or connection" {
     const cases = [_]struct { Behavior, anyerror }{
         .{ .reset, error.StreamReset },
         .{ .refuse, error.GrpcResourceExhausted },
-        .{ .goaway_error, error.ConnectionClosed },
+        .{ .goaway_close, error.ConnectionClosed },
         .{ .close, error.ConnectionClosed },
     };
     for (cases) |case| {
