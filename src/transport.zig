@@ -1,5 +1,6 @@
 const std = @import("std");
 const connections = @import("connections.zig");
+const compat = @import("compat.zig");
 const net = std.Io.net;
 const http2 = struct {
     pub const frame = @import("http2/frame.zig");
@@ -497,6 +498,11 @@ pub const Transport = struct {
     /// that is running now began, or 0. The server watches it.
     write_since_ms: ?*std.atomic.Value(i64) = null,
 
+    /// Monotonic nanoseconds (`compat.nanoTimestamp`) after which a read
+    /// fails with `error.DeadlineExceeded`. For plaintext connections read by
+    /// one thread.
+    read_deadline_ns: ?i128 = null,
+
     /// Most bytes given to the socket at once, so that `write_since_ms` tells
     /// a slow peer from one that has stopped reading.
     pub const WRITE_CHUNK_BYTES = 64 * 1024;
@@ -770,7 +776,7 @@ pub const Transport = struct {
                 .revents = 0,
             }};
             const n = WinsockPoll.WSAPoll(&fds, 1, timeout_ms);
-            return n > 0 and (fds[0].revents & readable) != 0;
+            return n > 0;
         }
         var fds = [_]std.posix.pollfd{.{
             .fd = self.stream.socket.handle,
@@ -778,16 +784,28 @@ pub const Transport = struct {
             .revents = 0,
         }};
         const n = std.posix.poll(&fds, timeout_ms) catch return false;
-        return n > 0 and (fds[0].revents & std.posix.POLL.IN) != 0;
+        // Also when the connection has ended: the read reports it.
+        return n > 0;
     }
 
     /// Read exactly `buf.len` bytes from the stream, handling partial reads.
     fn readExact(self: *Transport, buf: []u8) !void {
         var total: usize = 0;
         while (total < buf.len) {
+            if (self.read_deadline_ns) |deadline| try self.awaitReadable(deadline);
             const n = try self.ioRead(buf[total..]);
             if (n == 0) return TransportError.ConnectionClosed;
             total += n;
+        }
+    }
+
+    fn awaitReadable(self: *Transport, deadline: i128) error{DeadlineExceeded}!void {
+        if (self.tls_io != null) return;
+        while (true) {
+            const left_ns = deadline - compat.nanoTimestamp();
+            if (left_ns <= 0) return error.DeadlineExceeded;
+            const left_ms = @divTrunc(left_ns, std.time.ns_per_ms) + 1;
+            if (self.peerBytesPending(@intCast(@min(left_ms, 60_000)))) return;
         }
     }
 
