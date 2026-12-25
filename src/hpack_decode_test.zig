@@ -79,3 +79,29 @@ test "T1: hpack dynamic table push/get roundtrip" {
     try testing.expect(e.is_path);
     try testing.expectEqualSlices(u8, "/a.B/", e.path[0..e.path_len]);
 }
+
+test "decode stops storing fields past max_list_bytes and keeps the table" {
+    const hpack = @import("hpack_decoder.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var dec = hpack.Decoder.init(std.testing.allocator);
+    defer dec.deinit();
+    dec.max_list_bytes = 100;
+    var f: std.ArrayList(hpack.Field) = .empty;
+    // Two fields of 1 + 1 + 32 bytes fit, the third does not.
+    const ab = [_]u8{ 0x40, 1, 'a', 1, 'b' };
+    try std.testing.expectError(error.HeaderListTooLarge, dec.decode(&(ab ++ ab ++ ab ++ [_]u8{ 0x40, 1, 'c', 1, 'd' }), arena_state.allocator(), &f));
+    try std.testing.expectEqual(@as(usize, 2), f.items.len);
+    f.clearRetainingCapacity();
+    try dec.decode(&.{ 0xbe, 0xbf }, arena_state.allocator(), &f);
+    try std.testing.expectEqualStrings("c", f.items[0].name);
+    try std.testing.expectEqualStrings("a", f.items[1].name);
+    // A name taken from an entry that is evicted by the same insertion.
+    f.clearRetainingCapacity();
+    const big = [_]u8{ 0x7e, 0x7f, 0xbf, 0x1e } ++ [_]u8{'x'} ** 4030; // name of entry 62, value 4030
+    try std.testing.expectError(error.HeaderListTooLarge, dec.decode(&big, arena_state.allocator(), &f));
+    dec.max_list_bytes = 8192;
+    f.clearRetainingCapacity();
+    try dec.decode(&.{0xbe}, arena_state.allocator(), &f);
+    try std.testing.expectEqualStrings("c", f.items[0].name);
+}

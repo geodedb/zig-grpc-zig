@@ -55,6 +55,10 @@ pub const DEFAULT_MAX_RECV_MESSAGE_BYTES: u32 = 4 * 1024 * 1024;
 /// honour our SETTINGS never hit this. Closes I5 (#48).
 pub const MAX_HEADER_BLOCK_BYTES: usize = 8192;
 
+/// SETTINGS_MAX_HEADER_LIST_SIZE we advertise, and the largest decoded header
+/// list we accept.
+pub const ADVERTISED_MAX_HEADER_LIST_SIZE: u32 = 8192;
+
 /// Max consecutive DATA/HEADERS frames the stream-id-filtered client
 /// read paths will SKIP (frames belonging to other/completed streams)
 /// before declaring the peer abusive. A single unary call legitimately
@@ -938,7 +942,7 @@ pub const Transport = struct {
             .{ .id = SETTINGS_INITIAL_WINDOW_SIZE, .value = @intCast(ADVERTISED_INITIAL_WINDOW_SIZE) },
             .{ .id = SETTINGS_MAX_FRAME_SIZE, .value = DEFAULT_MAX_FRAME_SIZE },
             .{ .id = SETTINGS_MAX_CONCURRENT_STREAMS, .value = ADVERTISED_MAX_CONCURRENT_STREAMS },
-            .{ .id = SETTINGS_MAX_HEADER_LIST_SIZE, .value = 8192 },
+            .{ .id = SETTINGS_MAX_HEADER_LIST_SIZE, .value = ADVERTISED_MAX_HEADER_LIST_SIZE },
         };
         var bytes = try allocator.alloc(u8, entries.len * 6);
         errdefer allocator.free(bytes);

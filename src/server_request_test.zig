@@ -211,3 +211,91 @@ test "a refused call is reset and its remaining frames are ignored" {
     try c.data(3, one, true);
     try testing.expectEqualStrings("/A|one", (try c.await(3)).message());
 }
+
+test "a header list past the advertised size resets the stream only" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "next");
+    defer c.a.free(m);
+
+    // One table entry of 3000 bytes, then references to it.
+    var block: std.ArrayList(u8) = .empty;
+    defer block.deinit(c.a);
+    try block.appendSlice(c.a, &(.{ 0x40, 0x01, 'k', 0x7f, 0xb9, 0x16 })); // value length 3000
+    try block.appendNTimes(c.a, 'v', 3000);
+    try block.appendNTimes(c.a, 0xbe, 4000);
+    // The last field enters the table although the list is refused.
+    try block.appendSlice(c.a, &(.{ 0x44, 0x02 } ++ "/B".*));
+    try c.frame(.HEADERS, support.FF.END_HEADERS, 1, block.items);
+    try testing.expectEqual(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM, try c.awaitReset(1));
+
+    block.clearRetainingCapacity();
+    try support.appendField(c.a, &block, ":method", "POST");
+    try support.appendField(c.a, &block, ":scheme", "http");
+    try block.append(c.a, 0xbe);
+    try support.appendField(c.a, &block, "content-type", "application/grpc");
+    try c.frame(.HEADERS, support.FF.END_HEADERS, 3, block.items);
+    try c.data(3, m, true);
+    try testing.expectEqualStrings("/B|next", (try c.await(3)).message());
+}
+
+test "ambiguous request headers are malformed" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "12345");
+    defer c.a.free(m);
+
+    const cases = [_][]const support.Header{
+        &.{ .{ "content-length", "10" }, .{ "content-length", "10" } },
+        &.{.{ "content-length", "+10" }},
+        &.{.{ "content-length", "1_0" }},
+        &.{.{ "content-length", "" }},
+        &.{.{ "content-type", "text/plain" }},
+        &.{ .{ "authorization", "a" }, .{ "authorization", "b" } },
+    };
+    var sid: u31 = 1;
+    for (cases) |extra| {
+        try c.headers(sid, "/A", extra, false);
+        try testing.expectEqual(transport.HTTP2_ERROR_PROTOCOL_ERROR, try c.awaitReset(sid));
+        sid += 2;
+    }
+    try c.headers(sid, "/A", &.{.{ "content-length", "10" }}, false);
+    try c.data(sid, m, true);
+    try testing.expectEqualStrings("/A|12345", (try c.await(sid)).message());
+}
+
+test "a request with the wrong content-length does not reach a handler" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "12345");
+    defer c.a.free(m);
+    counted_calls.store(0, .monotonic);
+    try c.headers(1, "/Count", &.{.{ "content-length", "11" }}, false);
+    try c.data(1, m, true);
+    try testing.expectEqual(transport.HTTP2_ERROR_PROTOCOL_ERROR, try c.awaitReset(1));
+    try testing.expectEqual(@as(u32, 0), counted_calls.load(.monotonic));
+}
+
+test "a path longer than the server stores is not a known method" {
+    const s = try describeServer();
+    const name = "/" ++ "p" ** 255;
+    try s.handlers.append(s.allocator, .{ .name = name, .handler_fn = describeHandler });
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "x");
+    defer c.a.free(m);
+    try c.headers(1, name ++ "more", &.{}, false);
+    try c.data(1, m, true);
+    try testing.expectEqual(@as(?u8, 12), (try c.await(1)).status);
+    try c.headers(3, name, &.{}, false);
+    try c.data(3, m, true);
+    try testing.expectEqual(@as(?u8, 0), (try c.await(3)).status);
+}

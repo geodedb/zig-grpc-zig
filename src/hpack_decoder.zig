@@ -12,7 +12,13 @@
 const std = @import("std");
 const transport = @import("transport.zig");
 
-pub const Error = error{ CompressionError, OutOfMemory };
+pub const Error = error{
+    CompressionError,
+    OutOfMemory,
+    /// The block is valid and the dynamic table is up to date, but the
+    /// decoded list is larger than `Decoder.max_list_bytes`.
+    HeaderListTooLarge,
+};
 
 /// A decoded header field. `name` and `value` are owned by the allocator
 /// passed to `Decoder.decode` (use an arena and free it in one go).
@@ -116,6 +122,9 @@ pub const Decoder = struct {
     /// Upper bound the encoder may set via a size update — our
     /// SETTINGS_HEADER_TABLE_SIZE.
     settings_max_size: usize = DEFAULT_TABLE_SIZE,
+    /// Largest header list `decode` returns, counted like
+    /// SETTINGS_MAX_HEADER_LIST_SIZE: name + value + 32 bytes per field.
+    max_list_bytes: usize = std.math.maxInt(usize),
 
     pub fn init(allocator: std.mem.Allocator) Decoder {
         return .{ .allocator = allocator };
@@ -145,11 +154,13 @@ pub const Decoder = struct {
             self.evictTo(0);
             return;
         }
-        self.evictTo(self.max_size - entry_size);
+        // Copy first: `name` may belong to an entry that is evicted here
+        // (§4.4).
         const n = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(n);
         const v = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(v);
+        self.evictTo(self.max_size - entry_size);
         try self.entries.append(self.allocator, .{ .name = n, .value = v });
         self.size += entry_size;
     }
@@ -165,6 +176,10 @@ pub const Decoder = struct {
 
     /// Decode a complete header block, appending fields to `out`. Field
     /// strings are allocated from `arena`.
+    ///
+    /// Past `max_list_bytes` no more fields are stored, but the block is
+    /// decoded to its end so that the dynamic table stays in step with the
+    /// peer; then `error.HeaderListTooLarge` is returned.
     pub fn decode(
         self: *Decoder,
         block: []const u8,
@@ -173,21 +188,10 @@ pub const Decoder = struct {
     ) Error!void {
         var pos: usize = 0;
         var seen_field = false;
+        var list_bytes: usize = 0;
         while (pos < block.len) {
             const b = block[pos];
-            if (b & 0x80 != 0) {
-                // §6.1 indexed header field.
-                const idx = try decodeInt(block, &pos, 7);
-                const e = try self.lookup(idx);
-                try out.append(arena, .{ .name = try arena.dupe(u8, e.name), .value = try arena.dupe(u8, e.value) });
-                seen_field = true;
-            } else if (b & 0xC0 == 0x40) {
-                // §6.2.1 literal with incremental indexing.
-                const f = try self.decodeLiteral(block, &pos, 6, arena);
-                try self.add(f.name, f.value);
-                try out.append(arena, f);
-                seen_field = true;
-            } else if (b & 0xE0 == 0x20) {
+            if (b & 0xE0 == 0x20) {
                 // §6.3 dynamic table size update: only at the start of a
                 // block (§4.2) and never above our SETTINGS value.
                 if (seen_field) return error.CompressionError;
@@ -195,15 +199,30 @@ pub const Decoder = struct {
                 if (new_size > self.settings_max_size) return error.CompressionError;
                 self.max_size = new_size;
                 self.evictTo(new_size);
-            } else {
-                // §6.2.2 without indexing (0000) / §6.2.3 never indexed (0001).
-                const f = try self.decodeLiteral(block, &pos, 4, arena);
-                try out.append(arena, f);
-                seen_field = true;
+                continue;
             }
+            seen_field = true;
+            // Strings of a table entry are borrowed until they are stored.
+            const f: Field = if (b & 0x80 != 0) blk: {
+                // §6.1 indexed header field.
+                const e = try self.lookup(try decodeInt(block, &pos, 7));
+                break :blk .{ .name = e.name, .value = e.value };
+            } else if (b & 0xC0 == 0x40)
+                // §6.2.1 literal with incremental indexing.
+                try self.decodeLiteral(block, &pos, 6, arena)
+            else
+                // §6.2.2 without indexing (0000) / §6.2.3 never indexed (0001).
+                try self.decodeLiteral(block, &pos, 4, arena);
+
+            list_bytes += f.name.len + f.value.len + 32;
+            if (list_bytes <= self.max_list_bytes)
+                try out.append(arena, .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) });
+            if (b & 0xC0 == 0x40) try self.add(f.name, f.value);
         }
+        if (list_bytes > self.max_list_bytes) return error.HeaderListTooLarge;
     }
 
+    /// The name is borrowed from the table when it is an indexed one.
     fn decodeLiteral(
         self: *Decoder,
         block: []const u8,
@@ -215,7 +234,7 @@ pub const Decoder = struct {
         const name: []const u8 = if (name_idx == 0)
             try decodeString(block, pos, arena)
         else
-            try arena.dupe(u8, (try self.lookup(name_idx)).name);
+            (try self.lookup(name_idx)).name;
         const value = try decodeString(block, pos, arena);
         return .{ .name = name, .value = value };
     }

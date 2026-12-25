@@ -715,6 +715,9 @@ const GRPC_STATUS_RESOURCE_EXHAUSTED: u8 = 8;
 /// gRPC status 12 — UNIMPLEMENTED.
 const GRPC_STATUS_UNIMPLEMENTED: u8 = 12;
 
+/// Longest `:path` a call can be dispatched by.
+const MAX_METHOD_BYTES = 256;
+
 /// One fully-assembled inbound request, handed from a connection's reader
 /// thread to its handler thread.
 ///
@@ -724,7 +727,7 @@ const GRPC_STATUS_UNIMPLEMENTED: u8 = 12;
 /// would make `Transport.lastMethod()` describe the wrong request.
 const PendingRequest = struct {
     stream_id: u31,
-    method_buf: [256]u8 = .{0} ** 256,
+    method_buf: [MAX_METHOD_BYTES]u8 = .{0} ** MAX_METHOD_BYTES,
     method_len: usize = 0,
     auth_buf: [1024]u8 = .{0} ** 1024,
     auth_len: usize = 0,
@@ -935,6 +938,8 @@ fn validateRequestHeaders(fields: []const hpack.Field) error{Malformed}!RequestI
     var path: ?[]const u8 = null;
     var authority_seen = false;
     var regular_seen = false;
+    var content_type_seen = false;
+    var authorization_seen = false;
     for (fields) |f| {
         // §8.1.2: header field names MUST be lowercase.
         for (f.name) |c| if (c >= 'A' and c <= 'Z') return error.Malformed;
@@ -963,11 +968,18 @@ fn validateRequestHeaders(fields: []const hpack.Field) error{Malformed}!RequestI
         const connection_specific = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
         for (connection_specific) |name| if (std.mem.eql(u8, f.name, name)) return error.Malformed;
         if (std.mem.eql(u8, f.name, "te") and !std.mem.eql(u8, f.value, "trailers")) return error.Malformed;
+        // Fields with one value: with two, peers could disagree on which
+        // one counts.
         if (std.mem.eql(u8, f.name, "content-length")) {
-            info.content_length = std.fmt.parseInt(u64, f.value, 10) catch return error.Malformed;
+            if (info.content_length != null) return error.Malformed;
+            info.content_length = try parseContentLength(f.value);
         } else if (std.mem.eql(u8, f.name, "content-type")) {
-            info.is_grpc = std.mem.startsWith(u8, f.value, "application/grpc");
+            if (content_type_seen) return error.Malformed;
+            content_type_seen = true;
+            info.is_grpc = isGrpcContentType(f.value);
         } else if (std.mem.eql(u8, f.name, "authorization")) {
+            if (authorization_seen) return error.Malformed;
+            authorization_seen = true;
             info.authorization = f.value;
         }
     }
@@ -980,6 +992,19 @@ fn validateRequestHeaders(fields: []const hpack.Field) error{Malformed}!RequestI
     info.path = p;
     info.is_head = std.mem.eql(u8, m, "HEAD");
     return info;
+}
+
+/// Digits only (RFC 9110 §8.6); `parseInt` alone takes a sign and `_`.
+fn parseContentLength(value: []const u8) error{Malformed}!u64 {
+    for (value) |c| if (!std.ascii.isDigit(c)) return error.Malformed;
+    return std.fmt.parseInt(u64, value, 10) catch error.Malformed;
+}
+
+/// application/grpc, also with a "+proto" suffix or parameters.
+fn isGrpcContentType(value: []const u8) bool {
+    const prefix = "application/grpc";
+    if (!std.mem.startsWith(u8, value, prefix)) return false;
+    return value.len == prefix.len or value[prefix.len] == '+' or value[prefix.len] == ';';
 }
 
 /// RFC 7540 §8.1: trailers carry no pseudo-header fields.
@@ -1051,6 +1076,7 @@ fn readFrames(ctx: *ConnReader) !void {
 
     var decoder = hpack.Decoder.init(allocator);
     defer decoder.deinit();
+    decoder.max_list_bytes = transport.ADVERTISED_MAX_HEADER_LIST_SIZE;
 
     var open = std.AutoHashMap(u31, OpenStream).init(allocator);
     defer {
@@ -1149,6 +1175,14 @@ fn refuse(ctx: *ConnReader, state: *ReaderState, sid: u31, refusal: Refusal, end
     ctx.trans.endStreamWithStatus(sid, refusal.status, refusal.message) catch {};
     if (ended) return dropStream(ctx, state, sid);
     try closeStream(ctx, state, sid, transport.HTTP2_ERROR_NO_ERROR, true);
+}
+
+/// Check a new call before any of its body is taken.
+fn refuseAtHeaders(info: RequestInfo) ?Refusal {
+    if (!info.is_grpc) return null;
+    if (info.path.len > MAX_METHOD_BYTES)
+        return .{ .status = GRPC_STATUS_UNIMPLEMENTED, .message = "method not found" };
+    return null;
 }
 
 /// Add DATA to its stream's body. The call is refused when it brings a second
@@ -1255,9 +1289,10 @@ fn handleFrame(
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
             var fields: std.ArrayList(hpack.Field) = .empty;
-            decoder.decode(block, arena_state.allocator(), &fields) catch |err| switch (err) {
+            const list_too_large = if (decoder.decode(block, arena_state.allocator(), &fields)) |_| false else |err| switch (err) {
                 error.CompressionError => return connFault(transport.HTTP2_ERROR_COMPRESSION_ERROR),
                 error.OutOfMemory => return error.OutOfMemory,
+                error.HeaderListTooLarge => true,
             };
             const end_stream = frame.flags & FF.END_STREAM != 0;
             if (ignored) {
@@ -1270,6 +1305,7 @@ fn handleFrame(
                 // A second HEADERS on an open stream is the trailer block: it
                 // must end the stream and carry no pseudo-headers (§8.1).
                 if (!end_stream) return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
+                if (list_too_large) return streamFault(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
                 validateTrailers(fields.items) catch return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
                 return finishStream(ctx, state, sid);
             }
@@ -1284,11 +1320,17 @@ fn handleFrame(
             if (stripped.priority) |p| {
                 if (priorityDependency(p) == sid) return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             }
+            if (list_too_large) return streamFault(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
             const info = validateRequestHeaders(fields.items) catch
                 return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // §5.1.2: enforce the SETTINGS_MAX_CONCURRENT_STREAMS we advertise.
             if (ctx.active_streams.load(.acquire) >= transport.ADVERTISED_MAX_CONCURRENT_STREAMS)
                 return streamFault(transport.HTTP2_ERROR_REFUSED_STREAM);
+
+            if (refuseAtHeaders(info)) |refusal| {
+                try refuse(ctx, state, sid, refusal, end_stream);
+                return null;
+            }
 
             var st: OpenStream = .{
                 .req = .{ .stream_id = sid, .buffer = &.{} },
@@ -1296,6 +1338,8 @@ fn handleFrame(
                 .is_grpc = info.is_grpc,
                 .is_head = info.is_head,
             };
+            // `refuseAtHeaders` checked a call's path; another request's is
+            // not used.
             st.req.method_len = @min(info.path.len, st.req.method_buf.len);
             @memcpy(st.req.method_buf[0..st.req.method_len], info.path[0..st.req.method_len]);
             st.req.auth_len = @min(info.authorization.len, st.req.auth_buf.len);
