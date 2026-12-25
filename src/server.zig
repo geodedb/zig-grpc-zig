@@ -1210,7 +1210,27 @@ const ReaderState = struct {
     /// resets the stream. Streams the client reset are not in here: a frame
     /// on one of those is an error.
     closed_by_us: *std.AutoHashMap(u31, void),
+    /// Highest stream dropped from `closed_by_us` to make room. Frames on
+    /// streams up to here that are not open are ignored as well: nobody knows
+    /// any more who closed them.
+    forgotten: u31 = 0,
     resets: ResetBudget = .{},
+
+    /// A request frame on this stream comes too late to matter.
+    fn isLate(self: *const ReaderState, sid: u31) bool {
+        return self.closed_by_us.contains(sid) or (sid <= self.forgotten and !self.open.contains(sid));
+    }
+
+    fn rememberClosed(self: *ReaderState, sid: u31) !void {
+        if (self.closed_by_us.count() >= MAX_CLOSED_BY_US) {
+            var oldest: u31 = std.math.maxInt(u31);
+            var it = self.closed_by_us.keyIterator();
+            while (it.next()) |id| oldest = @min(oldest, id.*);
+            _ = self.closed_by_us.remove(oldest);
+            self.forgotten = @max(self.forgotten, oldest);
+        }
+        try self.closed_by_us.put(sid, {});
+    }
 };
 
 /// Limits how often streams of a connection end by a reset, from either side.
@@ -1244,12 +1264,7 @@ fn closeStream(ctx: *ConnReader, state: *ReaderState, sid: u31, code: u32, clien
     ctx.trans.writeRstStream(sid, code);
     ctx.trans.markStreamReset(sid);
     dropStream(ctx, state, sid);
-    if (!client_may_send) return;
-    if (state.closed_by_us.count() >= MAX_CLOSED_BY_US) {
-        ctx.trans.emitGoaway(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
-        return transport.TransportError.ProtocolError;
-    }
-    try state.closed_by_us.put(sid, {});
+    if (client_may_send) try state.rememberClosed(sid);
 }
 
 /// Forget an open stream and give back what it held.
@@ -1369,7 +1384,7 @@ fn handleFrame(
     switch (frame.frame_type) {
         @intFromEnum(FT.DATA) => {
             if (sid == 0) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
-            if (state.closed_by_us.contains(sid)) {
+            if (state.isLate(sid)) {
                 trans.maybeRefillRecvWindow(0, @intCast(payload.len));
                 if (endsStream(frame)) _ = state.closed_by_us.remove(sid);
                 return null;
@@ -1397,7 +1412,7 @@ fn handleFrame(
         @intFromEnum(FT.HEADERS) => {
             if (sid == 0 or sid % 2 == 0) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // SONNY-1838 / §5.1: HEADERS on a stream the peer already reset.
-            const ignored = state.closed_by_us.contains(sid);
+            const ignored = state.isLate(sid);
             if (!ignored and trans.isStreamReset(sid)) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             const stripped = http2.frame.stripPadding(payload, frame.flags, frame.flags & FF.PRIORITY != 0) catch
                 return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);

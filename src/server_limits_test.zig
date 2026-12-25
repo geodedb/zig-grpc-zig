@@ -48,6 +48,31 @@ fn expectEcho(c: *Client, sid: u31) !void {
     try testing.expectEqualStrings("hello", r.message());
 }
 
+test "a connection outlives any number of early refusals" {
+    var ts = try TestServer.start(try echoServer(true));
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    try expectEcho(&c, 1);
+    var sid: u31 = 3;
+    while (sid < 3 + 2 * 1500) : (sid += 2) {
+        try c.headers(sid, "/Echo", &.{}, false);
+        try testing.expectEqual(@as(?u8, 16), (try c.await(sid)).status);
+    }
+    // Frames that were on their way are ignored, also on the streams that
+    // were refused first. Their bytes go back to the connection's window.
+    try c.data(3, "late", false);
+    try c.data(3, "late", true);
+    var trailers: std.ArrayList(u8) = .empty;
+    defer trailers.deinit(c.a);
+    try support.appendField(c.a, &trailers, "x", "y");
+    try c.frame(.HEADERS, support.FF.END_HEADERS | support.FF.END_STREAM, 5, trailers.items);
+    try c.windowUpdate(7, 1);
+    try c.frame(.RST_STREAM, 0, 9, &.{ 0, 0, 0, 8 });
+    try expectEcho(&c, sid);
+    try testing.expectEqual(@as(?u32, null), c.goaway);
+}
+
 test "a message that cannot be taken ends its own call only" {
     var ts = try TestServer.start(try echoServer(false));
     defer ts.deinit();
