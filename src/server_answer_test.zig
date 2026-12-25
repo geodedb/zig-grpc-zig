@@ -110,3 +110,57 @@ test "a client without a header table is told that it stays empty" {
     try sendCall(&c, 3, "/Empty");
     try expectAnswer(&c, 3, 0);
 }
+
+test "answers that wait for credit give back all their streams" {
+    var ts = try startServer();
+    defer ts.deinit();
+    defer gate.set(testing.io);
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    // SETTINGS_INITIAL_WINDOW_SIZE = 0, and later 65535.
+    try c.frame(.SETTINGS, 0, 0, "\x00\x04\x00\x00\x00\x00");
+    var sid: u31 = 1;
+    while (sid < 180) : (sid += 2) try plainRequest(&c, sid);
+    try c.frame(.SETTINGS, 0, 0, "\x00\x04\x00\x00\xff\xff");
+    // As many again have a place.
+    while (sid < 360) : (sid += 2) try c.headers(sid, "/Gated", &.{}, false);
+    try c.frame(.PING, 0, 0, "12345678");
+    while (c.ping_acks == 0) try c.step();
+    sid = 1;
+    while (sid < 180) : (sid += 2) try testing.expectEqualStrings("415", &(try c.await(sid)).http_status);
+    while (sid < 360) : (sid += 2) try testing.expectEqual(null, (try c.response(sid)).rst);
+}
+
+test "a client that says GOAWAY still gets its answers" {
+    var ts = try startServer();
+    defer ts.deinit();
+    defer gate.set(testing.io);
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    try sendCall(&c, 1, "/Gated");
+    try started.wait(testing.io);
+    try sendCall(&c, 3, "/Gated");
+    try c.headers(5, "/Gated", &.{}, false);
+    try c.frame(.GOAWAY, 0, 0, &(.{0} ** 8));
+    // Nothing new is taken.
+    try sendCall(&c, 7, "/Gated");
+    try testing.expectEqual(transport.HTTP2_ERROR_REFUSED_STREAM, try c.awaitReset(7));
+    gate.set(testing.io);
+    try c.data(5, "\x00\x00\x00\x00\x02ok", true);
+    for ([_]u31{ 1, 3 }) |sid| try testing.expectEqualStrings("hello", (try c.await(sid)).message());
+    try testing.expectEqualStrings("ok", (try c.await(5)).message());
+    // Then the server closes the connection.
+    try c.awaitClose();
+}
+
+test "a client that says GOAWAY without a call is disconnected" {
+    var ts = try startServer();
+    defer ts.deinit();
+    defer gate.set(testing.io);
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    try sendCall(&c, 1, "/Empty");
+    _ = try c.await(1);
+    try c.frame(.GOAWAY, 0, 0, &(.{0} ** 8));
+    try c.awaitClose();
+}

@@ -92,7 +92,7 @@ pub const Handler = struct {
 ///     `writeMessage` / `writeStreamMessage` / `endStream` keep targeting
 ///     the stream being served.
 ///
-/// TEARDOWN is deterministic: the reader exits on EOF/error/GOAWAY and
+/// TEARDOWN is deterministic: the reader exits on EOF or an error and
 /// closes the queue (carrying any fatal error), dropping the calls that wait:
 /// they are not run. The handler finishes the call it is serving, leaves the
 /// loop, shuts the socket down and JOINS the reader before
@@ -474,11 +474,18 @@ pub const GrpcServer = struct {
 
     /// Accept connections until `stop` is called (returns normally) or the
     /// listener fails for good (returns the error).
+    ///
+    /// `deinit` waits for a `start` that is running, but cannot know of one
+    /// that is about to begin: when `start` has a thread of its own, call
+    /// `stop` and join that thread before `deinit`.
     pub fn start(self: *GrpcServer) !void {
-        self.accepting.store(1, .release);
+        const io = self.io;
+        const accepting = &self.accepting;
+        accepting.store(1, .release);
         defer {
-            self.accepting.store(0, .release);
-            self.io.futexWake(u32, &self.accepting.raw, std.math.maxInt(u32));
+            // `deinit` may return from here on: nothing of `self` is read.
+            accepting.store(0, .release);
+            io.futexWake(u32, &accepting.raw, std.math.maxInt(u32));
         }
         try self.health_check.setStatus("grpc.health.v1.Health", .SERVING);
         if (self.lacksAuthDecision()) std.log.warn(
@@ -703,6 +710,8 @@ pub const GrpcServer = struct {
 
         while (queue.pop()) |request| {
             const message = request.message();
+            // After the release.
+            defer reader_ctx.wakeIfDrained();
             defer reader_ctx.release(request.buffer);
 
             const compression_alg = compression.Compression.Algorithm.none;
@@ -775,6 +784,12 @@ pub const GrpcServer = struct {
                     // on to the next queued RPC. The connection is healthy.
                     if (err == error.StreamReset) {
                         std.log.info("stream {d} reset by peer mid-RPC; abandoning it", .{stream_id});
+                        observability.endServerSpan(__obs_span, 1); // gRPC CANCELLED
+                        continue;
+                    }
+                    // The client has gone; nobody reads a trailer.
+                    if (err == error.PeerGone or isDisconnect(err)) {
+                        std.log.info("client left during stream {d}", .{stream_id});
                         observability.endServerSpan(__obs_span, 1); // gRPC CANCELLED
                         continue;
                     }
@@ -964,6 +979,8 @@ const ConnReader = struct {
     /// stops on EOF/error, which is the usual path.
     shutdown: std.atomic.Value(bool) = .init(false),
     connection: *connections.Connection,
+    /// The client has said GOAWAY: the connection ends with its last call.
+    draining: std.atomic.Value(bool) = .init(false),
     /// Request bytes held for this connection, bounded by
     /// `GrpcServer.max_conn_buffered_bytes`. Added to by the reader, given
     /// back by whoever drops the bytes.
@@ -975,6 +992,18 @@ const ConnReader = struct {
         _ = self.buffered.fetchSub(buffer.len, .release);
         self.server.allocator.free(buffer);
         self.connection.streamEnded();
+    }
+
+    /// No call is left on a connection the client is done with. Whoever ends
+    /// the last call sees it, because all these accesses are ordered.
+    fn isDrained(self: *ConnReader) bool {
+        return self.draining.load(.seq_cst) and self.connection.active_streams.load(.seq_cst) == 0;
+    }
+
+    /// The handler has finished a call; the reader may be waiting for a frame.
+    fn wakeIfDrained(self: *ConnReader) void {
+        // SHUT_RD == 0: the end of the last answer may still be on its way.
+        if (self.isDrained()) _ = std.c.shutdown(self.trans.stream.socket.handle, 0);
     }
 
     /// Start no more calls and drop those that wait. Returns the highest
@@ -1249,6 +1278,7 @@ fn readFrames(ctx: *ConnReader) !void {
         const carries_request = frame.frame_type == @intFromEnum(http2.frame.FrameType.DATA) or
             frame.frame_type == @intFromEnum(http2.frame.FrameType.HEADERS);
         ctx.connection.frameHandled(carries_request, open.count() + pending_bodies.count());
+        if (ctx.isDrained()) return transport.TransportError.ConnectionClosed;
     }
 }
 
@@ -1558,7 +1588,8 @@ fn handleFrame(
             const info = validateRequestHeaders(fields.items) catch
                 return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // §5.1.2: enforce the SETTINGS_MAX_CONCURRENT_STREAMS we advertise.
-            if (ctx.connection.active_streams.load(.acquire) >= transport.ADVERTISED_MAX_CONCURRENT_STREAMS)
+            if (ctx.draining.load(.monotonic) or
+                ctx.connection.active_streams.load(.acquire) >= transport.ADVERTISED_MAX_CONCURRENT_STREAMS)
                 return streamFault(transport.HTTP2_ERROR_REFUSED_STREAM);
 
             if (refuseAtHeaders(self, info)) |refusal| {
@@ -1634,10 +1665,10 @@ fn handleFrame(
         },
         @intFromEnum(FT.GOAWAY) => {
             if (sid != 0) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
-            // GOAWAY tears the whole connection down (the peer is done
-            // with it): exit the reader, which trips `markPeerGone` and
-            // releases every parked writer with `error.PeerGone`.
-            return transport.TransportError.ConnectionClosed;
+            // The client is done with the connection, but not with its open
+            // calls (§6.8): finish them and take no new ones.
+            ctx.draining.store(true, .seq_cst);
+            return null;
         },
         @intFromEnum(FT.RST_STREAM) => {
             // SONNY-1838 / §5.4.2: a well-formed RST_STREAM ends ONE stream;
@@ -1715,6 +1746,11 @@ fn isOneMessage(body: []const u8) bool {
 
 /// Send as much of each pending 415 body as the send windows allow.
 fn flushPendingBodies(ctx: *ConnReader, state: *ReaderState) void {
+    while (flushSomeBodies(ctx, state)) {}
+}
+
+/// Returns true when more of them may be finished than were removed.
+fn flushSomeBodies(ctx: *ConnReader, state: *ReaderState) bool {
     const body = transport.Transport.UNSUPPORTED_MEDIA_TYPE_BODY;
     var finished: [16]u31 = undefined;
     var n_finished: usize = 0;
@@ -1744,6 +1780,7 @@ fn flushPendingBodies(ctx: *ConnReader, state: *ReaderState) void {
         _ = state.pending_bodies.remove(sid);
         ctx.connection.streamEnded();
     }
+    return n_finished == finished.len;
 }
 
 /// Hand a request to the handler thread. Never blocks: when the queue is

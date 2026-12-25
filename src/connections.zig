@@ -107,7 +107,7 @@ pub const Connection = struct {
     /// A stream is finished.
     pub fn streamEnded(self: *Connection) void {
         self.touch();
-        _ = self.active_streams.fetchSub(1, .release);
+        _ = self.active_streams.fetchSub(1, .seq_cst);
     }
 
     fn touch(self: *Connection) void {
