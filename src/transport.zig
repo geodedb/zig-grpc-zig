@@ -367,6 +367,13 @@ pub fn decodeGrpcPrefix(buf: []const u8) error{InvalidGrpcPrefix}!GrpcPrefix {
     return .{ .compressed = buf[0] == 1, .msg_len = msg_len };
 }
 
+/// See `Transport.before_goaway`. `run` is called by the thread that sends
+/// the GOAWAY, once for each.
+pub const BeforeGoaway = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque) u31,
+};
+
 pub const Transport = struct {
     stream: net.Stream,
     io: std.Io,
@@ -374,6 +381,10 @@ pub const Transport = struct {
     allocator: std.mem.Allocator,
     /// Track the stream ID from the client's HEADERS frame for responses
     last_stream_id: u31,
+    /// Asked for the last stream id of a GOAWAY before it is sent. A server
+    /// sets it: it must name the highest call that may have been processed,
+    /// and start none after that. Without it `last_stream_id` is sent.
+    before_goaway: ?BeforeGoaway = null,
     /// HTTP/2 `:authority` header value used by client write paths.
     /// Heap-allocated via `allocator.dupe`; freed in `deinit`. For server
     /// transports this is an empty slice and unused.
@@ -1375,15 +1386,14 @@ pub const Transport = struct {
     /// Send a GOAWAY frame with FRAME_SIZE_ERROR. Best-effort: ignores
     /// any write failure since we are about to tear the connection down.
     pub fn emitGoawayFrameSizeError(self: *Transport) void {
-        const bytes = buildGoawayFrameSizeError(self.allocator, self.last_stream_id) catch return;
-        defer self.allocator.free(bytes);
-        self.ioWrite(bytes) catch {};
+        self.emitGoaway(HTTP2_ERROR_FRAME_SIZE_ERROR);
     }
 
     /// Send a GOAWAY carrying `error_code`. Best-effort (see
     /// emitGoawayFrameSizeError).
     pub fn emitGoaway(self: *Transport, error_code: u32) void {
-        const bytes = buildGoawayFrame(self.allocator, self.last_stream_id, error_code) catch return;
+        const last = if (self.before_goaway) |before| before.run(before.ctx) else self.last_stream_id;
+        const bytes = buildGoawayFrame(self.allocator, last, error_code) catch return;
         defer self.allocator.free(bytes);
         self.ioWrite(bytes) catch {};
     }
@@ -1391,9 +1401,7 @@ pub const Transport = struct {
     /// Send a GOAWAY with PROTOCOL_ERROR. Best-effort (see
     /// emitGoawayFrameSizeError).
     pub fn emitGoawayProtocolError(self: *Transport) void {
-        const bytes = buildGoawayFrame(self.allocator, self.last_stream_id, HTTP2_ERROR_PROTOCOL_ERROR) catch return;
-        defer self.allocator.free(bytes);
-        self.ioWrite(bytes) catch {};
+        self.emitGoaway(HTTP2_ERROR_PROTOCOL_ERROR);
     }
 
     /// Apply the parameters in a peer SETTINGS frame payload. Each entry
