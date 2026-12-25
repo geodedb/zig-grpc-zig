@@ -899,7 +899,7 @@ pub const Transport = struct {
         }
     }
 
-    fn awaitReadable(self: *Transport, deadline: i128) error{DeadlineExceeded}!void {
+    pub fn awaitReadable(self: *Transport, deadline: i128) error{DeadlineExceeded}!void {
         if (self.tls_io != null) return;
         while (true) {
             const left_ns = deadline - compat.nanoTimestamp();

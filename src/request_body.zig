@@ -11,6 +11,7 @@
 //! response later (`Transport.pending`).
 
 const std = @import("std");
+const compat = @import("compat.zig");
 const FrameType = @import("http2/frame.zig").FrameType;
 const FrameFlags = @import("http2/frame.zig").FrameFlags;
 const transport_mod = @import("transport.zig");
@@ -32,8 +33,10 @@ pub const Reader = enum {
 /// response is then ready to be read.
 ///
 /// `SendLimit` says how long it waits for credit, without a limit if
-/// `Transport.flow_credit_timeout_ns` is 0. The limit does not interrupt a
-/// read that has begun.
+/// `Transport.flow_credit_timeout_ns` is 0. With `.caller`,
+/// `Transport.read_deadline_ns` holds as well; and `error.DeadlineExceeded`
+/// means that the connection is lost. Over TLS that reader cannot wait with a
+/// limit and gets `error.DeadlineUnsupported` once it would have to.
 pub fn send(transport: *Transport, stream_id: u31, bytes: []const u8, reader: Reader) !void {
     const limit: SendLimit = .start(transport.io, transport.flow_credit_timeout_ns, bytes.len);
     var rest = bytes;
@@ -51,13 +54,28 @@ pub fn send(transport: *Transport, stream_id: u31, bytes: []const u8, reader: Re
 
 /// Null if the peer has ended the stream.
 fn reserveReading(transport: *Transport, stream_id: u31, wanted: u32, limit: SendLimit) !?u32 {
-    const started = std.Io.Clock.awake.now(transport.io);
     const wait_ns = limit.next(transport.io);
     if (wait_ns == 0) return transport.giveUpWaitingForCredit(stream_id);
+    // The limit of the call, which also holds for reading the response.
+    const call_deadline = transport.read_deadline_ns;
+    defer transport.read_deadline_ns = call_deadline;
+    const never = std.math.maxInt(i128);
+    if (wait_ns) |ns| transport.read_deadline_ns = @min(call_deadline orelse never, compat.nanoTimestamp() + ns);
     while (true) {
         const granted = transport.tryReserveSendCredit(stream_id, wanted);
         if (granted > 0) return granted;
-        if (!waitForFrame(transport, started, wait_ns)) return transport.giveUpWaitingForCredit(stream_id);
+        waitForFrame(transport) catch |err| switch (err) {
+            error.DeadlineExceeded => {
+                if (compat.nanoTimestamp() >= call_deadline orelse never) return err;
+                // Between two frames, so the connection stays usable. Within
+                // one, in `takeFrame`, it would not.
+                return transport.giveUpWaitingForCredit(stream_id);
+            },
+            error.DeadlineUnsupported => {
+                transport.writeRstStream(stream_id, transport_mod.HTTP2_ERROR_CANCEL);
+                return err;
+            },
+        };
         if (try takeFrame(transport, stream_id)) {
             // The peer does not want the rest, and the stream has to end.
             transport.writeRstStream(stream_id, transport_mod.HTTP2_ERROR_CANCEL);
@@ -66,21 +84,11 @@ fn reserveReading(transport: *Transport, stream_id: u31, wanted: u32, limit: Sen
     }
 }
 
-/// False once `wait_ns` have passed since `started`.
-fn waitForFrame(transport: *Transport, started: std.Io.Timestamp, wait_ns: ?u64) bool {
-    const limit = wait_ns orelse return true;
-    const left = timeLeft(transport, started, limit);
-    if (left == 0) return false;
-    const left_ms = std.math.lossyCast(i32, left / std.time.ns_per_ms + 1);
-    if (transport.peerBytesPending(left_ms)) return true;
-    // Before the time is up it could not wait, because of TLS or an error of
-    // the connection. Reading shows which.
-    return timeLeft(transport, started, limit) > 0;
-}
-
-fn timeLeft(transport: *const Transport, started: std.Io.Timestamp, limit: u64) u64 {
-    const waited = started.durationTo(std.Io.Clock.awake.now(transport.io)).nanoseconds;
-    return limit -| std.math.lossyCast(u64, waited);
+/// Wait until a frame begins to arrive, or until `read_deadline_ns`.
+fn waitForFrame(transport: *Transport) error{ DeadlineExceeded, DeadlineUnsupported }!void {
+    const deadline = transport.read_deadline_ns orelse return;
+    if (transport.tls_io != null) return error.DeadlineUnsupported;
+    try transport.awaitReadable(deadline);
 }
 
 /// Read one frame and act on it. Returns whether the peer ended the stream.

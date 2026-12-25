@@ -41,7 +41,9 @@ pub const GrpcClient = struct {
     /// Most time one call may take, in nanoseconds; then it fails with
     /// `error.DeadlineExceeded`. 0 (default): no limit. The connection cannot
     /// be used for further calls after that. With TLS a limit is
-    /// `error.DeadlineUnsupported`: `TlsIo` can only wait without limit.
+    /// `error.DeadlineUnsupported`: `TlsIo` can only wait without limit. The
+    /// same goes for a request that has to wait for the server's window, unless
+    /// `transport.flow_credit_timeout_ns` is 0.
     call_timeout_ns: u64 = 0,
     peer: net.IpAddress,
     warned_of_clear_token: bool = false,
@@ -117,6 +119,7 @@ pub const GrpcClient = struct {
         }) catch |err| switch (err) {
             // These concern the call only.
             error.FlowControlTimeout,
+            error.DeadlineUnsupported,
             error.StreamReset,
             error.MethodPathTooLong,
             error.AuthorityTooLong,
