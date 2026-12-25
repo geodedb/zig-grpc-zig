@@ -11,6 +11,7 @@ const http2 = struct {
 };
 const hpack = @import("hpack_decoder.zig");
 const connections = @import("connections.zig");
+const LogLimit = @import("log_limit.zig").LogLimit;
 const compat = @import("compat.zig");
 
 pub const Transport = transport.Transport;
@@ -172,6 +173,8 @@ pub const GrpcServer = struct {
     max_conns_per_addr: usize = DEFAULT_MAX_CONNS / 2,
     /// The connections being served; `deinit` waits for them.
     connections: connections.Connections = .{},
+    /// Limits the messages about single calls, over all connections.
+    call_log: LogLimit = .{},
     /// Set by `stop`.
     stopping: std.atomic.Value(bool) = .init(false),
     /// 1 while `start` runs. A futex: `deinit` waits for 0.
@@ -747,7 +750,7 @@ pub const GrpcServer = struct {
                 };
                 observability.endServerSpan(__obs_span, 0); // gRPC OK
             } else {
-                std.log.warn("No handler for method '{f}' (stream {d})", .{ printable(method), stream_id });
+                warnCall(self, "No handler for method '{f}' (stream {d})", .{ printable(method), stream_id });
                 trans.endStreamWithStatus(stream_id, 12, "method not found") catch |err| {
                     std.log.err("Failed to emit UNIMPLEMENTED trailer: {}", .{err});
                 };
@@ -1180,7 +1183,7 @@ fn readFrames(ctx: *ConnReader) !void {
         const fault = try handleFrame(ctx, frame, &decoder, &state, &max_opened_sid);
         const reset = fault != null or frame.frame_type == @intFromEnum(http2.frame.FrameType.RST_STREAM);
         if (reset and state.resets.exceeds(compat.nanoTimestamp())) {
-            std.log.warn("closing connection: more than {d} stream resets in a short time", .{ResetBudget.MAX});
+            std.log.warn("closing connection: more than {d} stream resets in a short time", .{state.resets.max});
             trans.emitGoaway(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
             return transport.TransportError.ProtocolError;
         }
@@ -1214,7 +1217,12 @@ const ReaderState = struct {
     /// streams up to here that are not open are ignored as well: nobody knows
     /// any more who closed them.
     forgotten: u31 = 0,
-    resets: ResetBudget = .{},
+    /// Streams that ended by a reset, from either side.
+    resets: Budget = .{ .max = 1000 },
+    /// Calls refused at their HEADERS.
+    refusals: Budget = .{ .max = 2000 },
+    /// The connection has had a call that was not refused at its HEADERS.
+    had_call: bool = false,
 
     /// A request frame on this stream comes too late to matter.
     fn isLate(self: *const ReaderState, sid: u31) bool {
@@ -1233,20 +1241,20 @@ const ReaderState = struct {
     }
 };
 
-/// Limits how often streams of a connection end by a reset, from either side.
-/// Such streams do not count as open, but each has cost work.
-const ResetBudget = struct {
-    const MAX = 1000;
+/// Limits how often something happens on a connection that costs work without
+/// leading to a call.
+const Budget = struct {
     const PERIOD_NS = 10 * std.time.ns_per_s;
 
+    max: u32,
     count: u32 = 0,
     period_start: i128 = 0,
 
-    /// Count one reset; true when there are too many.
-    fn exceeds(self: *ResetBudget, now: i128) bool {
-        if (now - self.period_start >= PERIOD_NS) self.* = .{ .period_start = now };
-        self.count += 1;
-        return self.count > MAX;
+    /// Count one; true when there are too many.
+    fn exceeds(self: *Budget, now: i128) bool {
+        if (now - self.period_start >= PERIOD_NS) self.* = .{ .max = self.max, .period_start = now };
+        self.count +|= 1;
+        return self.count > self.max;
     }
 };
 
@@ -1294,19 +1302,29 @@ fn refuse(ctx: *ConnReader, state: *ReaderState, sid: u31, refusal: Refusal, end
 
 /// Text from the peer for the log: control characters and the like come out
 /// as \xNN, so that it stays within its line.
+///
+/// Only the first `MAX_METHOD_BYTES` appear; no method has a longer path.
 fn printable(text: []const u8) @TypeOf(std.ascii.hexEscape("", .lower)) {
-    return std.ascii.hexEscape(text, .lower);
+    return std.ascii.hexEscape(text[0..@min(text.len, MAX_METHOD_BYTES)], .lower);
+}
+
+/// Log a call that is not served. A client can cause many of these with
+/// little effort, so only some are written.
+fn warnCall(server: *GrpcServer, comptime format: []const u8, args: anytype) void {
+    const left_out = server.call_log.take(connections.nowMs()) orelse return;
+    if (left_out > 0) std.log.warn("{d} messages about calls were left out", .{left_out});
+    std.log.warn(format, args);
 }
 
 /// The auth gate (GAP-0001 / #2): why the call's token does not authorize it,
 /// or null when it does.
 fn rejectToken(server: *GrpcServer, info: RequestInfo) ?[]const u8 {
     if (info.authorization.len == 0) {
-        std.log.warn("auth gate: missing 'authorization' for {f}", .{printable(info.path)});
+        warnCall(server, "auth gate: missing 'authorization' for {f}", .{printable(info.path)});
         return "missing authorization";
     }
     const claims = server.auth.verifyToken(info.authorization) catch |err| {
-        std.log.warn("auth gate: rejected {f}: {s}", .{ printable(info.path), @errorName(err) });
+        warnCall(server, "auth gate: rejected {f}: {s}", .{ printable(info.path), @errorName(err) });
         return @errorName(err);
     };
     // The subject is not passed to handlers.
@@ -1319,7 +1337,8 @@ fn refuseAtHeaders(server: *GrpcServer, info: RequestInfo) ?Refusal {
     if (!info.is_grpc) return null;
     if (server.require_auth) {
         if (rejectToken(server, info)) |why| {
-            const span = observability.startServerSpan(.{ .method = "POST", .route = info.path, .url = info.path });
+            const route = info.path[0..@min(info.path.len, MAX_METHOD_BYTES)];
+            const span = observability.startServerSpan(.{ .method = "POST", .route = route, .url = route });
             defer span.end(null);
             observability.endServerSpan(span, GRPC_STATUS_UNAUTHENTICATED);
             return .{ .status = GRPC_STATUS_UNAUTHENTICATED, .message = why };
@@ -1336,7 +1355,7 @@ fn refuseAtHeaders(server: *GrpcServer, info: RequestInfo) ?Refusal {
 fn receiveBody(ctx: *ConnReader, st: *OpenStream, data: []const u8) !?Refusal {
     const sid = st.req.stream_id;
     if (ctx.buffered.load(.acquire) + data.len > ctx.server.max_conn_buffered_bytes) {
-        std.log.warn("connection holds too many request bytes; refusing stream {d}", .{sid});
+        warnCall(ctx.server, "connection holds too many request bytes; refusing stream {d}", .{sid});
         return .{ .status = GRPC_STATUS_RESOURCE_EXHAUSTED, .message = "too many request bytes in flight" };
     }
     try st.body.appendSlice(ctx.server.allocator, data);
@@ -1471,9 +1490,14 @@ fn handleFrame(
                 return streamFault(transport.HTTP2_ERROR_REFUSED_STREAM);
 
             if (refuseAtHeaders(self, info)) |refusal| {
+                // Where calls have been accepted, other users of the
+                // connection would suffer from its end.
+                if (state.refusals.exceeds(compat.nanoTimestamp()) and !state.had_call)
+                    return connFault(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
                 try refuse(ctx, state, sid, refusal, end_stream);
                 return null;
             }
+            state.had_call = state.had_call or info.is_grpc;
 
             var st: OpenStream = .{
                 .req = .{ .stream_id = sid, .buffer = &.{} },
@@ -1651,7 +1675,8 @@ fn flushPendingBodies(ctx: *ConnReader, state: *ReaderState) void {
 /// full the stream is refused with RESOURCE_EXHAUSTED (MAX_PENDING_REQUESTS).
 fn enqueue(ctx: *ConnReader, request: PendingRequest) void {
     if (ctx.queue.push(request)) return;
-    std.log.warn(
+    warnCall(
+        ctx.server,
         "connection request queue full ({d}); refusing stream {d}",
         .{ MAX_PENDING_REQUESTS, request.stream_id },
     );
@@ -1672,4 +1697,12 @@ test "only unexpected accept errors in a row end the accept loop" {
     try std.testing.expect(errors.next(error.ConnectionAborted) != null);
     for (0..max) |_| try std.testing.expect(errors.next(error.Unexpected) != null);
     try std.testing.expectEqual(null, errors.next(error.Unexpected));
+}
+
+test "text from a peer takes a bounded place in the log" {
+    var out: [8192]u8 = undefined;
+    const long: [3900]u8 = @splat(0xff);
+    const text = try std.fmt.bufPrint(&out, "{f}", .{printable(&long)});
+    try std.testing.expect(text.len <= 4 * MAX_METHOD_BYTES);
+    try std.testing.expectEqualStrings("/a\\x0ab", try std.fmt.bufPrint(&out, "{f}", .{printable("/a\nb")}));
 }

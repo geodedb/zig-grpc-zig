@@ -73,6 +73,28 @@ test "a connection outlives any number of early refusals" {
     try testing.expectEqual(@as(?u32, null), c.goaway);
 }
 
+test "a connection that only sends refused calls is closed" {
+    var ts = try TestServer.start(try echoServer(true));
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    var sid: u31 = 1;
+    while (sid < 2 * 2100) : (sid += 2) c.headers(sid, "/Echo", &.{}, true) catch break;
+    try c.awaitClose();
+}
+
+test "refused calls do not end a connection that others use" {
+    var ts = try TestServer.start(try echoServer(true));
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    try expectEcho(&c, 1);
+    var sid: u31 = 3;
+    while (sid < 2 * 2100) : (sid += 2) try c.headers(sid, "/Echo", &.{}, true);
+    try expectEcho(&c, sid);
+    try testing.expectEqual(@as(?u32, null), c.goaway);
+}
+
 test "a message that cannot be taken ends its own call only" {
     var ts = try TestServer.start(try echoServer(false));
     defer ts.deinit();
