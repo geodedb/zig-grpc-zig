@@ -91,6 +91,10 @@ pub const Response = struct {
     data: std.ArrayList(u8) = .empty,
     status: ?u8 = null,
     http_status: [3]u8 = "000".*,
+    is_grpc: bool = false,
+    /// A header block after the first one had a pseudo-header.
+    late_pseudo_header: bool = false,
+    header_blocks: u32 = 0,
     rst: ?u32 = null,
     ended: bool = false,
 
@@ -119,6 +123,8 @@ pub const Client = struct {
     stream_credit: std.AutoHashMapUnmanaged(u31, i64) = .empty,
     peer_initial_window: i64 = 65535,
     ping_acks: usize = 0,
+    /// Of the first header block that arrived.
+    first_header_byte: ?u8 = null,
     /// Give every DATA byte back to the server's connection window.
     auto_credit: bool = true,
 
@@ -270,7 +276,11 @@ pub const Client = struct {
                 defer arena.deinit();
                 var fields: std.ArrayList(hpack.Field) = .empty;
                 try self.decoder.decode(f.payload, arena.allocator(), &fields);
+                if (self.first_header_byte == null) self.first_header_byte = f.payload[0];
+                r.header_blocks += 1;
                 for (fields.items) |h| {
+                    if (r.header_blocks > 1 and h.name[0] == ':') r.late_pseudo_header = true;
+                    if (std.mem.eql(u8, h.name, "content-type")) r.is_grpc = std.mem.eql(u8, h.value, "application/grpc");
                     if (std.mem.eql(u8, h.name, "grpc-status")) r.status = try std.fmt.parseInt(u8, h.value, 10);
                     if (std.mem.eql(u8, h.name, ":status") and h.value.len == 3) r.http_status = h.value[0..3].*;
                 }

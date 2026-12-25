@@ -75,6 +75,13 @@ fn freeTransport(t: *transport.Transport) void {
     t.allocator.free(t.authority);
 }
 
+/// No response HEADERS went out before, so the block begins with them.
+fn afterResponseHeaders(payload: []const u8) ![]const u8 {
+    const response = &transport.RESPONSE_HEADERS_BYTES;
+    try testing.expect(std.mem.startsWith(u8, payload, response));
+    return payload[response.len..];
+}
+
 test "endStreamWithStatus emits HEADERS with grpc-status=16 and grpc-message=unauthenticated" {
     const allocator = testing.allocator;
 
@@ -109,7 +116,7 @@ test "endStreamWithStatus emits HEADERS with grpc-status=16 and grpc-message=una
     );
     try testing.expectEqual(@as(u31, 1), stream_id);
 
-    const payload = capture.out.items[9 .. 9 + payload_len];
+    const payload = try afterResponseHeaders(capture.out.items[9 .. 9 + payload_len]);
 
     // grpc-status: LIE literal-name 0x40, name len 11, "grpc-status",
     // value len 2, "16" (UNAUTHENTICATED).
@@ -178,7 +185,7 @@ test "endStreamWithStatus with code=0 and no message matches legacy endStream su
     const expected = [_]u8{
         0x40, 11, 'g', 'r', 'p', 'c', '-', 's', 't', 'a', 't', 'u', 's', 1, '0',
     };
-    const payload = capture.out.items[9 .. 9 + payload_len];
+    const payload = try afterResponseHeaders(capture.out.items[9 .. 9 + payload_len]);
     try testing.expectEqualSlices(u8, &expected, payload);
 }
 
@@ -195,7 +202,7 @@ test "endStreamWithStatus with multi-digit status code encodes as decimal ASCII"
 
     const hdr = capture.out.items[0..9];
     const payload_len = (@as(u24, hdr[0]) << 16) | (@as(u24, hdr[1]) << 8) | @as(u24, hdr[2]);
-    const payload = capture.out.items[9 .. 9 + payload_len];
+    const payload = try afterResponseHeaders(capture.out.items[9 .. 9 + payload_len]);
 
     // 0x40, 11, "grpc-status", 2, "12"
     const expected = [_]u8{

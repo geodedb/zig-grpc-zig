@@ -51,7 +51,9 @@ const Outcome = struct {
 };
 
 fn parseGrpcStatusFromTrailers(payload: []const u8) ?u32 {
-    var i: usize = 0;
+    // An answer without a message begins with the response headers.
+    const response = &transport.RESPONSE_HEADERS_BYTES;
+    var i: usize = if (std.mem.startsWith(u8, payload, response)) response.len else 0;
     while (i < payload.len) {
         const b = payload[i];
         if (b == 0x40) {

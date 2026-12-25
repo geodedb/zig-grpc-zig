@@ -381,6 +381,10 @@ pub const Transport = struct {
     allocator: std.mem.Allocator,
     /// Track the stream ID from the client's HEADERS frame for responses
     last_stream_id: u31,
+    /// Stream on which response HEADERS went out last, and whose trailers are
+    /// still to come. A connection has one handler, which answers one stream
+    /// at a time. Guarded by `write_mutex`.
+    answering_sid: u31 = 0,
     /// Asked for the last stream id of a GOAWAY before it is sent. A server
     /// sets it: it must name the highest call that may have been processed,
     /// and start none after that. Without it `last_stream_id` is sent.
@@ -1552,6 +1556,8 @@ pub const Transport = struct {
     /// multi-frame sequences (e.g. HEADERS+DATA+TRAILERS in `writeMessage`)
     /// so the whole sequence is atomic on the wire.
     fn writeFrameLocked(self: *Transport, frame_type: http2.frame.FrameType, flags: u8, stream_id: u31, payload: []const u8) !void {
+        if (frame_type == .HEADERS)
+            self.answering_sid = if (flags & http2.frame.FrameFlags.END_STREAM == 0) stream_id else 0;
         const length: u24 = @intCast(payload.len);
         var header: [9]u8 = undefined;
         header[0] = @intCast((length >> 16) & 0xFF);
@@ -2540,13 +2546,26 @@ pub const Transport = struct {
         // fired) — the socket is dead, so skip the write instead of
         // failing on it. See `isPeerGone`.
         if (self.isPeerGone()) return;
-        const sid = self.last_stream_id;
-        try self.writeFrame(.HEADERS, http2.frame.FrameFlags.END_STREAM | http2.frame.FrameFlags.END_HEADERS, sid, &OK_TRAILERS_BYTES);
+        try self.writeEnd(self.last_stream_id, &OK_TRAILERS_BYTES, &(RESPONSE_HEADERS_BYTES ++ OK_TRAILERS_BYTES));
+    }
+
+    /// End a stream with `trailers`, or with `whole` when no response HEADERS
+    /// went out on it: then the block is the whole response and needs
+    /// `:status` and `content-type` too.
+    fn writeEnd(self: *Transport, stream_id: u31, trailers: []const u8, whole: []const u8) !void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        const block = if (self.answering_sid == stream_id) trailers else whole;
+        const answering = self.answering_sid;
+        try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_STREAM | http2.frame.FrameFlags.END_HEADERS, stream_id, block);
+        // The reader ends other streams while a handler answers one.
+        if (answering != stream_id) self.answering_sid = answering;
     }
 
     /// End a gRPC stream with a non-zero (or zero) status code and an
-    /// optional `grpc-message`. Emits a single trailer-only HEADERS frame
-    /// with END_STREAM | END_HEADERS, encoding `grpc-status` as decimal-ASCII
+    /// optional `grpc-message`. Emits a single HEADERS frame
+    /// with END_STREAM | END_HEADERS, which begins with `:status` and
+    /// `content-type` when it is the only one of the stream, encoding `grpc-status` as decimal-ASCII
     /// and (if provided) `grpc-message` as a literal value.
     ///
     /// Status codes per the gRPC core spec
@@ -2571,7 +2590,7 @@ pub const Transport = struct {
 
         // Compute payload size up-front so we can allocate a single buffer
         // and emit one frame.
-        // Layout:
+        // Layout, after RESPONSE_HEADERS_BYTES:
         //   0x40, 11, "grpc-status",  <code_len>, <code_bytes>
         //   [optional] 0x40, 12, "grpc-message", <msg_len>, <msg_bytes>
         const status_overhead: usize = 1 + 1 + 11 + 1; // type + name_len + name + value_len
@@ -2580,7 +2599,8 @@ pub const Transport = struct {
             // Truncate to 127 to fit a 7-bit varint length prefix.
             msg_slice = if (m.len > 127) m[0..127] else m;
         }
-        var total: usize = status_overhead + code_str.len;
+        const prefix = RESPONSE_HEADERS_BYTES.len;
+        var total: usize = prefix + status_overhead + code_str.len;
         if (msg_slice) |m| {
             total += 1 + 1 + 12 + 1 + m.len; // type + name_len + name + value_len + value
         }
@@ -2588,7 +2608,8 @@ pub const Transport = struct {
         const payload = try self.allocator.alloc(u8, total);
         defer self.allocator.free(payload);
 
-        var i: usize = 0;
+        @memcpy(payload[0..prefix], &RESPONSE_HEADERS_BYTES);
+        var i: usize = prefix;
         payload[i] = 0x40; // LIE literal-name
         i += 1;
         payload[i] = 11; // "grpc-status".len
@@ -2615,12 +2636,7 @@ pub const Transport = struct {
 
         std.debug.assert(i == total);
 
-        try self.writeFrame(
-            .HEADERS,
-            http2.frame.FrameFlags.END_STREAM | http2.frame.FrameFlags.END_HEADERS,
-            stream_id,
-            payload,
-        );
+        try self.writeEnd(stream_id, payload[prefix..], payload);
     }
 
     /// Body of the `415 Unsupported Media Type` answer to a non-gRPC request.
@@ -2637,7 +2653,11 @@ pub const Transport = struct {
         const headers = [_]u8{ 0x08, 0x03 } ++ "415".* ++ [_]u8{ 0x0f, 0x10, 0x0a } ++ "text/plain".*;
         const flags: u8 = http2.frame.FrameFlags.END_HEADERS |
             (if (end_stream) http2.frame.FrameFlags.END_STREAM else @as(u8, 0));
-        try self.writeFrame(.HEADERS, flags, stream_id, &headers);
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        const answering = self.answering_sid;
+        defer self.answering_sid = answering;
+        try self.writeFrameLocked(.HEADERS, flags, stream_id, &headers);
     }
 
     /// Reserve up to `n` bytes of send credit WITHOUT waiting: returns the
