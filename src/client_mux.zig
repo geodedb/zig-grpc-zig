@@ -13,6 +13,7 @@ const std = @import("std");
 const client_flow = @import("client_flow.zig");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
+const message_encoding = @import("message_encoding.zig");
 const auth = @import("features/auth.zig");
 const observability = @import("observability.zig");
 const response = @import("client_response.zig");
@@ -367,13 +368,17 @@ pub const ClientMux = struct {
                 std.log.warn("sending an authorization token without TLS to another host", .{});
         }
 
-        const compressed = try self.compression.compress(request, compression_alg);
-        defer self.allocator.free(compressed);
+        var packed_request: message_encoding.PackedRequest = undefined;
+        try packed_request.init(&self.compression, request, compression_alg, metadata);
+        defer packed_request.deinit(self.allocator);
 
         var slot: StreamSlot = .{};
         defer slot.deinit(self.allocator);
 
-        const prepared = try self.transport.prepareRequest(compressed, method_path, .{ .metadata = metadata });
+        const prepared = try self.transport.prepareRequest(packed_request.bytes, method_path, .{
+            .metadata = packed_request.metadata,
+            .compressed = packed_request.compressed,
+        });
         defer prepared.deinit(self.allocator);
 
         const sid = try self.openStream(&slot, prepared);

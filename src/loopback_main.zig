@@ -5,9 +5,8 @@
 //! Scenarios:
 //!   1. Sequential single-call round-trips (smoke test).
 //!   2. Large payload (256 KB request, byte-perfect echo).
-//!   3. Compression in loopback (.gzip, .deflate) with a passthrough handler
-//!      so client-side compress/decompress round-trips through unchanged
-//!      server bytes.
+//!   3. Compression in loopback (.gzip, .deflate) with a passthrough handler,
+//!      which gets the message as the client had it.
 //!   4. Server streaming (handler emits N messages then endStream; client
 //!      reads them all via streamCall).
 //!   5. Concurrent connections (N client threads, each with its own
@@ -125,12 +124,7 @@ fn scenarioCompression(allocator: std.mem.Allocator, io: std.Io) !void {
         const resp = try client.call("/Passthrough", original, alg);
         defer allocator.free(resp);
 
-        // The handler returns the compressed request in a message that is not
-        // marked as compressed, so the client leaves it as it is.
-        var codec = compression.Compression.init(allocator);
-        const unpacked = try codec.decompressLimited(resp, alg, original.len);
-        defer allocator.free(unpacked);
-        if (!std.mem.eql(u8, unpacked, original)) {
+        if (!std.mem.eql(u8, resp, original)) {
             fatal("compression {s}: round-trip differs", .{@tagName(alg)});
         }
         std.log.info("    ok ({s})", .{@tagName(alg)});

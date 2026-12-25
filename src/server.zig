@@ -2,6 +2,7 @@ const std = @import("std");
 const proto = @import("proto/service.zig");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
+const message_encoding = @import("message_encoding.zig");
 const auth = @import("features/auth.zig");
 const streaming = @import("features/streaming.zig");
 const health = @import("features/health.zig");
@@ -640,12 +641,7 @@ pub const GrpcServer = struct {
         }
 
         while (queue.pop()) |request| {
-            const message = request.message();
             defer reader_ctx.release(request);
-
-            const compression_alg = compression.Compression.Algorithm.none;
-            const decompressed = try self.compression.decompress(message, compression_alg);
-            defer self.allocator.free(decompressed);
 
             // Route to handler by matching the request `:path` against the
             // registered handler's `name`. Closes GAP-0003 (#4): the legacy
@@ -705,7 +701,17 @@ pub const GrpcServer = struct {
                 }
             }
             if (matched) |handler| {
-                handler.handler_fn(decompressed, method, &trans, self.allocator) catch |err| {
+                const message = request.unpack(self.allocator, trans.max_recv_message_bytes) catch |err| {
+                    const refusal = message_encoding.refusal(err);
+                    std.log.warn("cannot unpack the request on stream {d}: {}", .{ stream_id, err });
+                    trans.endStreamWithStatus(stream_id, refusal.status, refusal.message) catch |trailer_err| {
+                        std.log.err("Failed to emit error trailer: {}", .{trailer_err});
+                    };
+                    observability.endServerSpan(__obs_span, refusal.status);
+                    continue;
+                };
+                defer self.allocator.free(message);
+                handler.handler_fn(message, method, &trans, self.allocator) catch |err| {
                     // SONNY-1838: the peer RST this stream mid-RPC, so the
                     // handler unwound stream-scoped. The stream is gone — do
                     // NOT emit a trailer (there is nothing to carry it and the
@@ -791,10 +797,13 @@ const PendingRequest = struct {
     /// Whoever takes the request off the queue gives it back with
     /// `ConnReader.release`.
     buffer: []u8,
+    /// What `grpc-encoding` says.
+    encoding: message_encoding.Encoding = .identity,
 
-    /// The gRPC message without its prefix.
-    fn message(self: *const PendingRequest) []const u8 {
-        return self.buffer[5..];
+    /// The message as the client had it, at most `max_len` octets. The
+    /// caller owns it.
+    fn unpack(self: *const PendingRequest, allocator: std.mem.Allocator, max_len: usize) message_encoding.UnpackError![]u8 {
+        return message_encoding.unpack(allocator, self.buffer[5..], self.buffer[0] == 1, self.encoding, max_len);
     }
 
     fn method(self: *const PendingRequest) []const u8 {
@@ -1021,6 +1030,7 @@ const RequestInfo = struct {
     content_length: ?u64 = null,
     is_grpc: bool = false,
     is_head: bool = false,
+    encoding: message_encoding.Encoding = .identity,
 };
 
 /// RFC 7540 §8.1.2 checks for a request's header list. Any failure makes
@@ -1034,6 +1044,7 @@ fn validateRequestHeaders(fields: []const hpack.Field) error{Malformed}!RequestI
     var regular_seen = false;
     var content_type_seen = false;
     var authorization_seen = false;
+    var encoding_seen = false;
     for (fields) |f| {
         // §8.1.2: header field names MUST be lowercase.
         for (f.name) |c| if (c >= 'A' and c <= 'Z') return error.Malformed;
@@ -1075,6 +1086,10 @@ fn validateRequestHeaders(fields: []const hpack.Field) error{Malformed}!RequestI
             if (authorization_seen) return error.Malformed;
             authorization_seen = true;
             info.authorization = f.value;
+        } else if (std.mem.eql(u8, f.name, message_encoding.header_name)) {
+            if (encoding_seen) return error.Malformed;
+            encoding_seen = true;
+            info.encoding = .fromHeader(f.value);
         }
     }
     // §8.1.2.3: :method, :scheme and a non-empty :path are mandatory
@@ -1457,7 +1472,7 @@ fn handleFrame(
             }
 
             var st: OpenStream = .{
-                .req = .{ .stream_id = sid, .buffer = &.{} },
+                .req = .{ .stream_id = sid, .buffer = &.{}, .encoding = info.encoding },
                 .content_length = info.content_length,
                 .is_grpc = info.is_grpc,
                 .is_head = info.is_head,

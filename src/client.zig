@@ -1,6 +1,7 @@
 const std = @import("std");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
+const message_encoding = @import("message_encoding.zig");
 const auth = @import("features/auth.zig");
 const streaming = @import("features/streaming.zig");
 const response = @import("client_response.zig");
@@ -104,8 +105,7 @@ pub const GrpcClient = struct {
         self: *GrpcClient,
         x: *Exchange,
         method_path: []const u8,
-        message: []const u8,
-        metadata: ?*const std.StringHashMapUnmanaged([]const u8),
+        request: *const message_encoding.PackedRequest,
     ) !void {
         if (self.broken) |err| return err;
         defer if (self.transport.goaway_received and self.broken == null) {
@@ -116,8 +116,9 @@ pub const GrpcClient = struct {
             self.transport.read_deadline_ns = compat.nanoTimestamp() + self.call_timeout_ns;
         defer self.transport.read_deadline_ns = null;
 
-        self.transport.writeRequestWithOptions(x.sid, message, method_path, .{
-            .metadata = metadata,
+        self.transport.writeRequestWithOptions(x.sid, request.bytes, method_path, .{
+            .metadata = request.metadata,
+            .compressed = request.compressed,
             .reader = .caller,
         }) catch |err| switch (err) {
             // These concern the call only.
@@ -223,15 +224,16 @@ pub const GrpcClient = struct {
         compression_alg: compression.Compression.Algorithm,
         out: *std.ArrayList([]u8),
     ) !void {
-        const compressed = try self.compression.compress(request, compression_alg);
-        defer self.allocator.free(compressed);
+        var packed_request: message_encoding.PackedRequest = undefined;
+        try packed_request.init(&self.compression, request, compression_alg, null);
+        defer packed_request.deinit(self.allocator);
 
         var x = Exchange{
             .sid = try self.transport.nextClientStreamId(),
             .out = out,
         };
         defer x.deinit(self.allocator);
-        try self.exchange(&x, method_path, compressed, null);
+        try self.exchange(&x, method_path, &packed_request);
     }
 
     /// Unary RPC: returns the response message, owned by the caller. A status
@@ -288,15 +290,16 @@ pub const GrpcClient = struct {
         }
 
         // Compress request
-        const compressed = try self.compression.compress(request, compression_alg);
-        defer self.allocator.free(compressed);
+        var packed_request: message_encoding.PackedRequest = undefined;
+        try packed_request.init(&self.compression, request, compression_alg, if (headers.count() == 0) null else &headers);
+        defer packed_request.deinit(self.allocator);
 
         var x = Exchange{
             .sid = try self.transport.nextClientStreamId(),
             .out = null,
         };
         defer x.deinit(self.allocator);
-        try self.exchange(&x, method_path, compressed, if (headers.count() == 0) null else &headers);
+        try self.exchange(&x, method_path, &packed_request);
         const result = x.first orelse return transport.TransportError.StreamEndedWithoutMessage;
         x.first = null;
         observability.endClientSpan(__obs_span, 0); // gRPC OK
