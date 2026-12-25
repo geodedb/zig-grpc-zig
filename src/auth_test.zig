@@ -159,3 +159,14 @@ test "FIPS-0007b: generateToken HMAC verifies for a fixed key + claims (seam-rou
     defer allocator.free(claims.sub);
     try testing.expectEqualStrings("bob", claims.sub);
 }
+
+test "a token in clear text is reported beyond the own host" {
+    const parse = std.Io.net.IpAddress.parse;
+    try testing.expect(!auth.sendsTokenInClear(try parse("127.0.0.1", 1), false));
+    try testing.expect(!auth.sendsTokenInClear(try parse("127.8.9.10", 1), false));
+    try testing.expect(!auth.sendsTokenInClear(try parse("::1", 1), false));
+    try testing.expect(!auth.sendsTokenInClear(try parse("::ffff:127.0.0.1", 1), false));
+    try testing.expect(auth.sendsTokenInClear(try parse("192.0.2.1", 1), false));
+    try testing.expect(auth.sendsTokenInClear(try parse("2001:db8::1", 1), false));
+    try testing.expect(!auth.sendsTokenInClear(try parse("192.0.2.1", 1), true));
+}

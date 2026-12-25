@@ -195,3 +195,36 @@ test "one address cannot take every connection" {
         try testing.io.sleep(.fromMilliseconds(10), .awake);
     }
 }
+
+test "a server needs a secret" {
+    try testing.expectError(error.EmptySecret, server_mod.GrpcServer.initWithBind(testing.allocator, testing.io, "127.0.0.1", 0, ""));
+}
+
+test "a server without the auth gate says so unless that was chosen" {
+    const s = try TestServer.create();
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    s.require_auth = false;
+    s.allow_unauthenticated = false;
+    try testing.expect(s.lacksAuthDecision());
+    s.allow_unauthenticated = true;
+    try testing.expect(!s.lacksAuthDecision());
+    s.allow_unauthenticated = false;
+    s.require_auth = true;
+    try testing.expect(!s.lacksAuthDecision());
+}
+
+test "a failed init leaves no listener behind" {
+    // A free port.
+    var probe = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(testing.io, .{ .reuse_address = true });
+    const address = probe.socket.address;
+    probe.deinit(testing.io);
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const result = server_mod.GrpcServer.initWithBind(failing.allocator(), testing.io, "127.0.0.1", address.getPort(), "test-secret");
+    try testing.expectError(error.OutOfMemory, result);
+    if (address.connect(testing.io, .{ .mode = .stream })) |connection| {
+        connection.close(testing.io);
+        return error.TestStillListening;
+    } else |err| try testing.expectEqual(error.ConnectionRefused, err);
+}

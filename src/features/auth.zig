@@ -259,3 +259,16 @@ fn b64Decode(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     try b64url.Decoder.decode(out, data);
     return out;
 }
+
+/// Whether a token sent to `peer` can be read on the way: no TLS, and the
+/// peer is another host.
+pub fn sendsTokenInClear(peer: std.Io.net.IpAddress, tls: bool) bool {
+    if (tls) return false;
+    const mapped_v4 = [_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff };
+    const loopback_v6 = [_]u8{0} ** 15 ++ [_]u8{1};
+    return switch (peer) {
+        .ip4 => |a| a.bytes[0] != 127,
+        .ip6 => |a| !std.mem.eql(u8, &a.bytes, &loopback_v6) and
+            !(std.mem.startsWith(u8, &a.bytes, &mapped_v4) and a.bytes[12] == 127),
+    };
+}

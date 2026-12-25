@@ -9,6 +9,8 @@ pub fn main(init: std.process.Init) !void {
 
     var server = try GrpcServer.init(allocator, init.io, 50051, "secret-key");
     defer server.deinit();
+    // This example takes calls without a token; see also `require_auth`.
+    server.allow_unauthenticated = true;
 
     // Register handlers
     try server.handlers.append(

@@ -27,6 +27,7 @@ pub const TestServer = struct {
         const s = try testing.allocator.create(server_mod.GrpcServer);
         errdefer testing.allocator.destroy(s);
         s.* = try server_mod.GrpcServer.initWithBind(testing.allocator, testing.io, "127.0.0.1", 0, TEST_SECRET);
+        s.allow_unauthenticated = true;
         return s;
     }
 

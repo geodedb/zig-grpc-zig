@@ -47,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
     std.log.info("interop-zig-server listening on 127.0.0.1:{d}", .{port});
 
     var server = try GrpcServer.init(allocator, io, port, "interop");
+    server.allow_unauthenticated = true;
     defer server.deinit();
     try server.handlers.append(allocator, .{ .name = "/interop.Interop/Echo", .handler_fn = echoHandler });
 

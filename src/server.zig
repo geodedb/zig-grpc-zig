@@ -11,6 +11,7 @@ const http2 = struct {
 };
 const hpack = @import("hpack_decoder.zig");
 const connections = @import("connections.zig");
+const compat = @import("compat.zig");
 
 pub const Transport = transport.Transport;
 pub const TlsIo = transport.TlsIo;
@@ -111,8 +112,12 @@ pub const GrpcServer = struct {
     ///   * Token rejected by verifyToken  -> grpc-status 16 with @errorName
     /// When false (default), the server is unauthenticated and dispatches
     /// every request directly — the legacy behaviour, kept for tests and
-    /// for endpoints that don't need an auth gate.
+    /// for endpoints that don't need an auth gate. `start` then logs a
+    /// warning, see `allow_unauthenticated`.
     require_auth: bool = false,
+    /// Set this when calls without a token are intended, for example because
+    /// the handlers authenticate them. It only silences the warning.
+    allow_unauthenticated: bool = false,
     /// Counting semaphore that bounds the number of concurrent
     /// connection threads (closes CC-1 + MW-4). The accept loop
     /// `wait`s for a permit before spawning, and `connectionThread`
@@ -345,9 +350,12 @@ pub const GrpcServer = struct {
 
     /// Like `init` but binds the given interface (e.g. "0.0.0.0" for a
     /// deliberate public bind). Closes O1 (#53).
+    /// An empty `secret_key` is `error.EmptySecret`.
     pub fn initWithBind(allocator: std.mem.Allocator, io: std.Io, bind_address: []const u8, port: u16, secret_key: []const u8) !GrpcServer {
+        if (secret_key.len == 0) return error.EmptySecret;
         const address = try net.IpAddress.parse(bind_address, port);
-        const server = try address.listen(io, .{ .reuse_address = true });
+        var server = try address.listen(io, .{ .reuse_address = true });
+        errdefer server.deinit(io);
         // Resolve the admission cap. Fall back silently to the default
         // on any malformed env value rather than refusing to boot.
         const max_conns = maxConnsFromEnv(allocator) catch DEFAULT_MAX_CONNS;
@@ -369,6 +377,11 @@ pub const GrpcServer = struct {
             .max_conns_per_addr = limitFromEnv("GRPC_ZIG_MAX_CONNS_PER_ADDR", @max(16, max_conns / 2)),
             .max_conn_buffered_bytes = positiveFromEnv("GRPC_ZIG_MAX_CONN_BUFFERED_BYTES", DEFAULT_MAX_CONN_BUFFERED_BYTES),
         };
+    }
+
+    /// Nobody has said whether calls without a token are intended.
+    pub fn lacksAuthDecision(self: *const GrpcServer) bool {
+        return !self.require_auth and !self.allow_unauthenticated;
     }
 
     /// Read the connection-error counter (R3 / #58).
@@ -436,6 +449,10 @@ pub const GrpcServer = struct {
             self.io.futexWake(u32, &self.accepting.raw, std.math.maxInt(u32));
         }
         try self.health_check.setStatus("grpc.health.v1.Health", .SERVING);
+        if (self.lacksAuthDecision()) std.log.warn(
+            "the server takes calls without a token although it has a secret; set require_auth, or allow_unauthenticated if this is intended",
+            .{},
+        );
 
         var watching: std.atomic.Value(u32) = .init(1);
         const watchdog = try std.Thread.spawn(.{}, watchConnections, .{ self, &watching });
@@ -712,7 +729,7 @@ pub const GrpcServer = struct {
                 };
                 observability.endServerSpan(__obs_span, 0); // gRPC OK
             } else {
-                std.log.warn("No handler for method '{s}' (stream {d})", .{ method, stream_id });
+                std.log.warn("No handler for method '{f}' (stream {d})", .{ printable(method), stream_id });
                 trans.endStreamWithStatus(stream_id, 12, "method not found") catch |err| {
                     std.log.err("Failed to emit UNIMPLEMENTED trailer: {}", .{err});
                 };
@@ -1105,6 +1122,12 @@ fn readFrames(ctx: *ConnReader) !void {
         defer allocator.free(frame.payload);
         const highest_before = max_opened_sid;
         const fault = try handleFrame(ctx, frame, &decoder, &state, &max_opened_sid);
+        const reset = fault != null or frame.frame_type == @intFromEnum(http2.frame.FrameType.RST_STREAM);
+        if (reset and state.resets.exceeds(compat.nanoTimestamp())) {
+            std.log.warn("closing connection: more than {d} stream resets in a short time", .{ResetBudget.MAX});
+            trans.emitGoaway(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
+            return transport.TransportError.ProtocolError;
+        }
         if (fault) |f| {
             if (f.connection) {
                 std.log.warn("HTTP/2 connection error 0x{x} on frame type {d} stream {d}", .{ f.code, frame.frame_type, frame.stream_id });
@@ -1131,6 +1154,24 @@ const ReaderState = struct {
     /// resets the stream. Streams the client reset are not in here: a frame
     /// on one of those is an error.
     closed_by_us: *std.AutoHashMap(u31, void),
+    resets: ResetBudget = .{},
+};
+
+/// Limits how often streams of a connection end by a reset, from either side.
+/// Such streams do not count as open, but each has cost work.
+const ResetBudget = struct {
+    const MAX = 1000;
+    const PERIOD_NS = 10 * std.time.ns_per_s;
+
+    count: u32 = 0,
+    period_start: i128 = 0,
+
+    /// Count one reset; true when there are too many.
+    fn exceeds(self: *ResetBudget, now: i128) bool {
+        if (now - self.period_start >= PERIOD_NS) self.* = .{ .period_start = now };
+        self.count += 1;
+        return self.count > MAX;
+    }
 };
 
 /// Bound on `ReaderState.closed_by_us`.
@@ -1180,15 +1221,21 @@ fn refuse(ctx: *ConnReader, state: *ReaderState, sid: u31, refusal: Refusal, end
     try closeStream(ctx, state, sid, transport.HTTP2_ERROR_NO_ERROR, true);
 }
 
+/// Text from the peer for the log: control characters and the like come out
+/// as \xNN, so that it stays within its line.
+fn printable(text: []const u8) @TypeOf(std.ascii.hexEscape("", .lower)) {
+    return std.ascii.hexEscape(text, .lower);
+}
+
 /// The auth gate (GAP-0001 / #2): why the call's token does not authorize it,
 /// or null when it does.
 fn rejectToken(server: *GrpcServer, info: RequestInfo) ?[]const u8 {
     if (info.authorization.len == 0) {
-        std.log.warn("auth gate: missing 'authorization' for {s}", .{info.path});
+        std.log.warn("auth gate: missing 'authorization' for {f}", .{printable(info.path)});
         return "missing authorization";
     }
     const claims = server.auth.verifyToken(info.authorization) catch |err| {
-        std.log.warn("auth gate: rejected {s}: {s}", .{ info.path, @errorName(err) });
+        std.log.warn("auth gate: rejected {f}: {s}", .{ printable(info.path), @errorName(err) });
         return @errorName(err);
     };
     // The subject is not passed to handlers.

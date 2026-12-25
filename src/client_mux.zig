@@ -12,6 +12,7 @@
 const std = @import("std");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
+const auth = @import("features/auth.zig");
 const observability = @import("observability.zig");
 const response = @import("client_response.zig");
 const hpack = @import("hpack_decoder.zig");
@@ -138,6 +139,8 @@ pub const ClientMux = struct {
 
     streams: std.AutoHashMap(u31, *StreamSlot) = undefined,
     streams_mutex: std.Io.Mutex = .init,
+    peer: net.IpAddress,
+    warned_of_clear_token: std.atomic.Value(bool) = .init(false),
     /// Why the reader has stopped; no call can be answered after that.
     /// Guarded by `streams_mutex`.
     closed: ?anyerror = null,
@@ -190,6 +193,7 @@ pub const ClientMux = struct {
             .host = host_owned,
             .streams = std.AutoHashMap(u31, *StreamSlot).init(allocator),
             .decoder = hpack.Decoder.init(allocator),
+            .peer = address,
         };
         self.decoder.max_list_bytes = transport.ADVERTISED_MAX_HEADER_LIST_SIZE;
         conn_owned = false;
@@ -321,6 +325,13 @@ pub const ClientMux = struct {
         });
         defer __obs_span.end(null);
         errdefer observability.endClientSpan(__obs_span, 13); // gRPC INTERNAL
+
+        if (metadata) |m| {
+            if (m.contains("authorization") and
+                auth.sendsTokenInClear(self.peer, self.transport.tls_io != null) and
+                !self.warned_of_clear_token.swap(true, .monotonic))
+                std.log.warn("sending an authorization token without TLS to another host", .{});
+        }
 
         const compressed = try self.compression.compress(request, compression_alg);
         defer self.allocator.free(compressed);

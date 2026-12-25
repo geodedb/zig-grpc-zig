@@ -355,3 +355,31 @@ test "queued requests count for the connection's byte limit" {
     try testing.expectEqualStrings(m[5..], (try c.await(1)).message());
     try testing.expectEqualStrings(m[5..], (try c.await(3)).message());
 }
+
+test "a client that resets stream after stream is disconnected" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const cancel = [_]u8{ 0, 0, 0, 8 };
+    var sid: u31 = 1;
+    // Many resets are fine.
+    for (0..500) |_| {
+        try c.headers(sid, "/A", &.{}, false);
+        try c.frame(.RST_STREAM, 0, sid, &cancel);
+        sid += 2;
+    }
+    const m = try support.grpcMessage(c.a, "x");
+    defer c.a.free(m);
+    try c.headers(sid, "/A", &.{}, false);
+    try c.data(sid, m, true);
+    try testing.expectEqualStrings("/A|x", (try c.await(sid)).message());
+    // More than a thousand in a short time are not.
+    for (0..501) |_| {
+        sid += 2;
+        try c.headers(sid, "/A", &.{}, false);
+        try c.frame(.RST_STREAM, 0, sid, &cancel);
+    }
+    try c.awaitClose();
+    try testing.expectEqual(@as(?u32, 0xb), c.goaway);
+}

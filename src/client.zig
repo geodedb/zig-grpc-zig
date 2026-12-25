@@ -42,6 +42,8 @@ pub const GrpcClient = struct {
     /// `error.DeadlineExceeded`. 0 (default): no limit. The connection cannot
     /// be used for further calls after that.
     call_timeout_ns: u64 = 0,
+    peer: net.IpAddress,
+    warned_of_clear_token: bool = false,
     /// Why no further call is possible on this connection.
     broken: ?anyerror = null,
 
@@ -60,6 +62,7 @@ pub const GrpcClient = struct {
             .transport = try transport.Transport.initClient(allocator, io, connection, authority),
             .compression = compression.Compression.init(allocator),
             .auth = null,
+            .peer = address,
             .decoder = responseDecoder(allocator),
         };
     }
@@ -267,6 +270,10 @@ pub const GrpcClient = struct {
             const token = try auth_client.generateToken("client", 3600);
             token_owned = token;
             try headers.put(self.allocator, "authorization", token);
+            if (!self.warned_of_clear_token and auth.sendsTokenInClear(self.peer, self.transport.tls_io != null)) {
+                self.warned_of_clear_token = true;
+                std.log.warn("sending an authorization token without TLS to another host", .{});
+            }
         }
 
         // Compress request
