@@ -2180,7 +2180,7 @@ pub const Transport = struct {
     // Symbols are sorted by value within each group (canonical Huffman assignment).
     const HuffGroup = struct { bits: u8, first_code: u32, syms: []const u8 };
     const huff_groups = [_]HuffGroup{
-        .{ .bits = 5, .first_code = 0x00, .syms = &[_]u8{ '0', '1', '2', 'a', 'c', 'e', 'i', 'o', 's', 't' } },
+        .{ .bits = 5, .first_code = 0x0, .syms = &[_]u8{ '0', '1', '2', 'a', 'c', 'e', 'i', 'o', 's', 't' } },
         .{ .bits = 6, .first_code = 0x14, .syms = &[_]u8{ ' ', '%', '-', '.', '/', '3', '4', '5', '6', '7', '8', '9', '=', 'A', '_', 'b', 'd', 'f', 'g', 'h', 'l', 'm', 'n', 'p', 'r', 'u' } },
         .{ .bits = 7, .first_code = 0x5c, .syms = &[_]u8{ ':', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'Y', 'j', 'k', 'q', 'v', 'w', 'x', 'y', 'z' } },
         .{ .bits = 8, .first_code = 0xf8, .syms = &[_]u8{ '&', '*', ',', ';', 'X', 'Z' } },
@@ -2189,15 +2189,23 @@ pub const Transport = struct {
         .{ .bits = 12, .first_code = 0xffa, .syms = &[_]u8{ '#', '>' } },
         .{ .bits = 13, .first_code = 0x1ff8, .syms = &[_]u8{ 0, '$', '@', '[', ']', '~' } },
         .{ .bits = 14, .first_code = 0x3ffc, .syms = &[_]u8{ '^', '}' } },
-        .{ .bits = 15, .first_code = 0x7ffc, .syms = &[_]u8{ '<', '`' } },
-        .{ .bits = 19, .first_code = 0x7fff0, .syms = &[_]u8{ '\\', '{' } },
+        .{ .bits = 15, .first_code = 0x7ffc, .syms = &[_]u8{ '<', '`', '{' } },
+        .{ .bits = 19, .first_code = 0x7fff0, .syms = &[_]u8{ '\\', 195, 208 } },
+        .{ .bits = 20, .first_code = 0xfffe6, .syms = &[_]u8{ 128, 130, 131, 162, 184, 194, 224, 226 } },
+        .{ .bits = 21, .first_code = 0x1fffdc, .syms = &[_]u8{ 153, 161, 167, 172, 176, 177, 179, 209, 216, 217, 227, 229, 230 } },
+        .{ .bits = 22, .first_code = 0x3fffd2, .syms = &[_]u8{ 129, 132, 133, 134, 136, 146, 154, 156, 160, 163, 164, 169, 170, 173, 178, 181, 185, 186, 187, 189, 190, 196, 198, 228, 232, 233 } },
+        .{ .bits = 23, .first_code = 0x7fffd8, .syms = &[_]u8{ 1, 135, 137, 138, 139, 140, 141, 143, 147, 149, 150, 151, 152, 155, 157, 158, 165, 166, 168, 174, 175, 180, 182, 183, 188, 191, 197, 231, 239 } },
+        .{ .bits = 24, .first_code = 0xffffea, .syms = &[_]u8{ 9, 142, 144, 145, 148, 159, 171, 206, 215, 225, 236, 237 } },
+        .{ .bits = 25, .first_code = 0x1ffffec, .syms = &[_]u8{ 199, 207, 234, 235 } },
+        .{ .bits = 26, .first_code = 0x3ffffe0, .syms = &[_]u8{ 192, 193, 200, 201, 202, 205, 210, 213, 218, 219, 238, 240, 242, 243, 255 } },
+        .{ .bits = 27, .first_code = 0x7ffffde, .syms = &[_]u8{ 203, 204, 211, 212, 214, 221, 222, 223, 241, 244, 245, 246, 247, 248, 250, 251, 252, 253, 254 } },
+        .{ .bits = 28, .first_code = 0xfffffe2, .syms = &[_]u8{ 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 220, 249 } },
+        .{ .bits = 30, .first_code = 0x3ffffffc, .syms = &[_]u8{ 10, 13, 22 } },
     };
 
     /// Decode an RFC 7541 Huffman-coded byte string. Returns the number
     /// of decoded bytes written to `out`. Fails closed with
-    /// HuffmanDecodeError on: an unmapped code (incl. all non-printable /
-    /// high-byte symbols this table doesn't carry — gRPC metadata is
-    /// ASCII, so this is safe), the EOS symbol in the body, invalid
+    /// HuffmanDecodeError on: the EOS symbol in the body, invalid
     /// trailing padding, or output-buffer overflow. Public for tests.
     /// Closes I2 (#47).
     pub fn huffmanDecodeChecked(encoded: []const u8, out: []u8) TransportError!usize {
@@ -2221,17 +2229,14 @@ pub const Transport = struct {
                         break;
                     }
                 }
-                // No symbol in this table exceeds 19 bits; once we pass
-                // the longest code length without a match the remaining
-                // bits cannot be a code we carry (or are the EOS run).
-                // Treat as a decode error rather than silently dropping.
-                if (acc_bits > 19) return TransportError.HuffmanDecodeError;
+                // The longest code has 30 bits; the only one of that length
+                // without an octet is EOS (§5.2).
+                if (acc_bits == 30) return TransportError.HuffmanDecodeError;
             }
         }
         // RFC 7541 §5.2: any leftover bits must be fewer than 8 and must
         // be the most-significant bits of the EOS code (all ones). A
-        // full all-ones run that reached here (acc_bits would have
-        // tripped the >19 guard) is already rejected above.
+        // full EOS is already rejected above.
         if (acc_bits >= 8) return TransportError.HuffmanDecodeError;
         if (acc_bits > 0) {
             const ones: u32 = (@as(u32, 1) << @as(u5, @intCast(acc_bits))) - 1;
