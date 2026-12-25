@@ -20,32 +20,25 @@ fn respond(p: *Peer, sid: u31, message: []const u8) !void {
     try p.frame(.HEADERS, FF.END_HEADERS | FF.END_STREAM, sid, &transport.OK_TRAILERS_BYTES);
 }
 
-/// Runs one call of each client against `script` and checks the message.
-fn expectBoth(script: ScriptedServer.Script, options: ScriptedServer.Options, expected: []const u8) !void {
-    const a = testing.allocator;
-    {
+/// Runs one call of each client against `script` and checks the message, or
+/// the error.
+fn expectBoth(script: ScriptedServer.Script, options: ScriptedServer.Options, request: []const u8, expected: anyerror![]const u8) !void {
+    inline for (.{ client_mod.GrpcClient, mux_mod.ClientMux }) |C| {
+        const a = testing.allocator;
         var server: ScriptedServer = undefined;
         try server.start(script, options);
         const got = blk: {
-            var c = try client_mod.GrpcClient.init(a, testing.io, "127.0.0.1", server.port());
+            var c = try C.init(a, testing.io, "127.0.0.1", server.port());
             defer c.deinit();
-            break :blk c.call("/M", "x", .none);
+            break :blk c.call("/M", request, .none);
         };
         defer if (got) |g| a.free(g) else |_| {};
         try server.finish();
-        try testing.expectEqualStrings(expected, try got);
-    }
-    {
-        var server: ScriptedServer = undefined;
-        try server.start(script, options);
-        const got = blk: {
-            const c = try mux_mod.ClientMux.init(a, testing.io, "127.0.0.1", server.port());
-            defer c.deinit();
-            break :blk c.call("/M", "x", .none);
-        };
-        defer if (got) |g| a.free(g) else |_| {};
-        try server.finish();
-        try testing.expectEqualStrings(expected, try got);
+        if (expected) |e| {
+            try testing.expectEqualStrings(e, try got);
+        } else |e| {
+            try testing.expectError(e, got);
+        }
     }
 }
 
@@ -66,7 +59,7 @@ fn unknownFrameScript(p: *Peer) anyerror!void {
 }
 
 test "the clients ignore frames of unknown types" {
-    try expectBoth(unknownFrameScript, .{}, "answer");
+    try expectBoth(unknownFrameScript, .{}, "x", "answer");
 }
 
 test "Frame.decode refuses unknown types and short payloads" {
@@ -95,4 +88,211 @@ test "Frame.decode refuses unknown types and short payloads" {
     defer f.deinit(testing.allocator);
     try testing.expectEqual(@as(u31, 1), f.stream_id);
     try testing.expectEqualStrings("a", f.payload);
+}
+
+/// Cuts one 40 KiB response at several places, also inside the prefix, pads
+/// some of the frames and sends an empty one.
+fn splitScript(p: *Peer) anyerror!void {
+    const sid = try awaitRequest(p);
+    const m = try support.grpcMessage(p.a, long_text);
+    defer p.a.free(m);
+    try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
+    var from: usize = 0;
+    for ([_]usize{ 1, 3, 5, 6, 6, 9000, 20_000, 36_000, m.len }) |to| {
+        const padded = try std.mem.concat(p.a, u8, &.{ "\x07", m[from..to], "\x00" ** 7 });
+        defer p.a.free(padded);
+        if (to % 2 == 0) try p.frame(.DATA, FF.PADDED, sid, padded) else try p.data(sid, m[from..to], false);
+        from = to;
+    }
+    try p.frame(.HEADERS, FF.END_HEADERS | FF.END_STREAM, sid, &transport.OK_TRAILERS_BYTES);
+}
+
+const long_text = "0123456789abcdef" ** (40 * 64);
+
+test "a response message may be split and padded in any way" {
+    try expectBoth(splitScript, .{}, "x", long_text);
+}
+
+/// Trailers in a HEADERS frame and a CONTINUATION, compressed with the table.
+fn continuationScript(p: *Peer) anyerror!void {
+    const sid = try awaitRequest(p);
+    const m = try support.grpcMessage(p.a, "answer");
+    defer p.a.free(m);
+    try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
+    try p.data(sid, m, false);
+    try p.frame(.HEADERS, FF.END_STREAM, sid, transport.OK_TRAILERS_BYTES[0..6]);
+    try p.frame(.CONTINUATION, FF.END_HEADERS, sid, transport.OK_TRAILERS_BYTES[6..]);
+}
+
+test "response headers may continue in a second frame" {
+    try expectBoth(continuationScript, .{}, "x", "answer");
+}
+
+fn endWith(p: *Peer, comptime fields: []const support.Header, message: bool) !void {
+    const sid = try awaitRequest(p);
+    var block: std.ArrayList(u8) = .empty;
+    defer block.deinit(p.a);
+    if (message) {
+        const m = try support.grpcMessage(p.a, "partial result");
+        defer p.a.free(m);
+        try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
+        try p.data(sid, m, false);
+    }
+    for (fields) |f| try support.appendField(p.a, &block, f[0], f[1]);
+    try p.frame(.HEADERS, FF.END_HEADERS | FF.END_STREAM, sid, block.items);
+}
+
+fn endsWith(comptime fields: []const support.Header, comptime message: bool) ScriptedServer.Script {
+    return struct {
+        fn run(p: *Peer) anyerror!void {
+            try endWith(p, fields, message);
+        }
+    }.run;
+}
+
+test "a status other than OK is an error" {
+    const denied = [_]support.Header{ .{ ":status", "200" }, .{ "grpc-status", "16" } };
+    try expectBoth(endsWith(&denied, false), .{}, "x", error.GrpcUnauthenticated);
+    try expectBoth(endsWith(&.{.{ "grpc-status", "13" }}, true), .{}, "x", error.GrpcInternal);
+    try expectBoth(endsWith(&.{.{ "grpc-status", "99" }}, true), .{}, "x", error.GrpcUnknown);
+    try expectBoth(endsWith(&.{.{ "x", "y" }}, true), .{}, "x", error.MissingGrpcStatus);
+    try expectBoth(endsWith(&.{.{ ":status", "503" }}, false), .{}, "x", error.GrpcUnavailable);
+    try expectBoth(endsWith(&.{.{ "grpc-status", "0" }}, true), .{}, "x", "partial result");
+}
+
+test "streamCall returns the messages and the status" {
+    const a = testing.allocator;
+    var server: ScriptedServer = undefined;
+    try server.start(struct {
+        fn run(p: *Peer) anyerror!void {
+            const sid = try awaitRequest(p);
+            const two = try std.mem.concat(p.a, u8, &.{ "\x00\x00\x00\x00\x03one", "\x00\x00\x00\x00\x03two" });
+            defer p.a.free(two);
+            try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
+            try p.data(sid, two[0..10], false);
+            try p.data(sid, two[10..], false);
+            var block: std.ArrayList(u8) = .empty;
+            defer block.deinit(p.a);
+            try support.appendField(p.a, &block, "grpc-status", "10");
+            try p.frame(.HEADERS, FF.END_HEADERS | FF.END_STREAM, sid, block.items);
+        }
+    }.run, .{});
+    var out: std.ArrayList([]u8) = .empty;
+    defer {
+        for (out.items) |m| a.free(m);
+        out.deinit(a);
+    }
+    const result = blk: {
+        var c = try client_mod.GrpcClient.init(a, testing.io, "127.0.0.1", server.port());
+        defer c.deinit();
+        break :blk c.streamCall("/M", "x", .none, &out);
+    };
+    try server.finish();
+    try testing.expectError(error.GrpcAborted, result);
+    try testing.expectEqual(@as(usize, 2), out.items.len);
+    try testing.expectEqualStrings("two", out.items[1]);
+}
+
+fn sized(comptime n: usize) ScriptedServer.Script {
+    return struct {
+        fn run(p: *Peer) anyerror!void {
+            const sid = try awaitRequest(p);
+            const text = try p.a.alloc(u8, n);
+            defer p.a.free(text);
+            for (text, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 251);
+            const m = try support.grpcMessage(p.a, text);
+            defer p.a.free(m);
+            try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
+            try p.body(sid, m, false);
+            try p.frame(.HEADERS, FF.END_HEADERS | FF.END_STREAM, sid, &transport.OK_TRAILERS_BYTES);
+        }
+    }.run;
+}
+
+fn tooLargeScript(p: *Peer) anyerror!void {
+    const sid = try awaitRequest(p);
+    try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
+    // The prefix alone tells the size, 4 MiB and one byte.
+    try p.data(sid, "\x00\x00\x40\x00\x01", false);
+}
+
+test "responses around the size of a frame and of several megabytes" {
+    // With its prefix, a message of 16379 bytes fills one frame.
+    inline for (.{ 0, 1, 16378, 16379, 16380, 16384, 32763, 32764, 3 * 1024 * 1024 + 17, 4 * 1024 * 1024 }) |n| {
+        const text = try testing.allocator.alloc(u8, n);
+        defer testing.allocator.free(text);
+        for (text, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 251);
+        try expectBoth(sized(n), .{}, "x", text);
+    }
+    try expectBoth(tooLargeScript, .{}, "x", error.MessageTooLarge);
+}
+
+fn withEncoding(comptime encoding: ?[]const u8, comptime flag: u8, comptime bytes: []const u8) ScriptedServer.Script {
+    return struct {
+        fn run(p: *Peer) anyerror!void {
+            const sid = try awaitRequest(p);
+            var block: std.ArrayList(u8) = .empty;
+            defer block.deinit(p.a);
+            try support.appendField(p.a, &block, ":status", "200");
+            if (encoding) |e| try support.appendField(p.a, &block, "grpc-encoding", e);
+            try p.frame(.HEADERS, FF.END_HEADERS, sid, block.items);
+            const m = try support.grpcMessage(p.a, bytes);
+            defer p.a.free(m);
+            m[0] = flag;
+            try p.data(sid, m, false);
+            try p.frame(.HEADERS, FF.END_HEADERS | FF.END_STREAM, sid, &transport.OK_TRAILERS_BYTES);
+        }
+    }.run;
+}
+
+test "a response message is decompressed when it says so" {
+    const gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xcb\x48\xcd\xc9\xc9\x57\xc8\xa0\x3b\x09\x00\x2f\xfa\xf8\x48\x78\x00\x00\x00";
+    const zlib = "\x78\x9c\xcb\x48\xcd\xc9\xc9\x57\xc8\xa0\x3b\x09\x00\x77\xba\x2c\x11";
+    const plain = "hello " ** 20;
+    try expectBoth(withEncoding("gzip", 1, gzip), .{}, "x", plain);
+    try expectBoth(withEncoding("deflate", 1, zlib), .{}, "x", plain);
+    try expectBoth(withEncoding("gzip", 0, plain), .{}, "x", plain);
+    try expectBoth(withEncoding("gzip", 0, gzip), .{}, "x", gzip);
+    try expectBoth(withEncoding("snappy", 1, gzip), .{}, "x", error.UnsupportedCompression);
+    try expectBoth(withEncoding("identity", 1, gzip), .{}, "x", error.UnsupportedCompression);
+    try expectBoth(withEncoding(null, 1, gzip), .{}, "x", error.UnsupportedCompression);
+    try expectBoth(withEncoding("gzip", 1, gzip[0 .. gzip.len - 3]), .{}, "x", error.DecompressionFailed);
+}
+
+fn silentScript(p: *Peer) anyerror!void {
+    // The client gives up: a reset, or the end of the connection.
+    const sid = try awaitRequest(p);
+    _ = p.awaitReset(sid) catch |err| if (err != error.EndOfStream) return err;
+}
+
+test "a call ends at its time limit" {
+    inline for (.{ client_mod.GrpcClient, mux_mod.ClientMux }) |C| {
+        var server: ScriptedServer = undefined;
+        try server.start(silentScript, .{});
+        {
+            var c = try C.init(testing.allocator, testing.io, "127.0.0.1", server.port());
+            defer c.deinit();
+            c.call_timeout_ns = 200 * std.time.ns_per_ms;
+            try testing.expectError(error.DeadlineExceeded, c.call("/M", "x", .none));
+        }
+        try server.finish();
+    }
+}
+
+fn goawayScript(p: *Peer) anyerror!void {
+    try p.frame(.GOAWAY, 0, 0, &(.{0} ** 8));
+}
+
+test "a call after the end of the connection fails at once" {
+    var server: ScriptedServer = undefined;
+    try server.start(goawayScript, .{});
+    {
+        const c = try mux_mod.ClientMux.init(testing.allocator, testing.io, "127.0.0.1", server.port());
+        defer c.deinit();
+        // The reader ends on its own after the GOAWAY.
+        try testing.io.sleep(.fromMilliseconds(300), .awake);
+        c.call_timeout_ns = 3 * std.time.ns_per_s;
+        try testing.expectError(error.GoAway, c.call("/M", "x", .none));
+    }
+    try server.finish();
 }

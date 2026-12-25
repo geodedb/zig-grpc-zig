@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const net = std.Io.net;
 const GrpcClient = @import("client.zig").GrpcClient;
+const OK_TRAILERS_BYTES = @import("transport.zig").OK_TRAILERS_BYTES;
 const ClientMux = @import("client_mux.zig").ClientMux;
 
 /// Upper bound for the client's close to become visible on the peer socket.
@@ -84,10 +85,13 @@ const setup_and_response = [_]u8{
     0, 0, 4, 8, 0, 0, 0, 0, 0,
     0, 0, 0, 1, //
     0, 0, 7, 0,
-    1, 0, 0, 0,
+    0, 0, 0, 0,
     1,
-    0, 0, 0, 0, 2, 'h', 'i', //
-};
+    0, 0, 0,                     0, 2,         'h', 'i', //
+    0, 0, OK_TRAILERS_BYTES.len, 1, 0x4 | 0x1, 0,   0,
+    0,
+    1, //
+} ++ OK_TRAILERS_BYTES;
 
 fn acceptAndRespond(peer: *Peer) void {
     const conn = peer.server.accept(testing.io) catch return;
@@ -98,7 +102,7 @@ fn acceptAndRespond(peer: *Peer) void {
 
 test "GrpcClient.streamCall releases messages on allocation failure" {
     var completed: u32 = 0;
-    for (0..24) |fail_index| {
+    for (0..64) |fail_index| {
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
         const allocator = failing.allocator();
 

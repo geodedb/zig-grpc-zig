@@ -64,3 +64,26 @@ pub const Frame = struct {
         return .{ .length = length, .type = frame_type, .flags = flags, .stream_id = stream_id, .payload = payload };
     }
 };
+
+pub const Stripped = struct { body: []const u8, priority: ?[5]u8 };
+
+/// Strip §6.1/§6.2 padding (and, for HEADERS, the §6.2 priority block).
+/// Returns the remaining fragment, or a PROTOCOL_ERROR when the pad length
+/// does not fit the frame.
+pub fn stripPadding(payload: []const u8, flags: u8, has_priority: bool) error{ProtocolError}!Stripped {
+    var start: usize = 0;
+    var pad: usize = 0;
+    if (flags & FrameFlags.PADDED != 0) {
+        if (payload.len < 1) return error.ProtocolError;
+        pad = payload[0];
+        start = 1;
+    }
+    var priority: ?[5]u8 = null;
+    if (has_priority) {
+        if (payload.len < start + 5) return error.ProtocolError;
+        priority = payload[start..][0..5].*;
+        start += 5;
+    }
+    if (pad > payload.len - start) return error.ProtocolError;
+    return .{ .body = payload[start .. payload.len - pad], .priority = priority };
+}

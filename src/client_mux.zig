@@ -13,6 +13,8 @@ const std = @import("std");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
 const observability = @import("observability.zig");
+const response = @import("client_response.zig");
+const hpack = @import("hpack_decoder.zig");
 const net = std.Io.net;
 const http2 = struct {
     pub const frame = @import("http2/frame.zig");
@@ -20,21 +22,58 @@ const http2 = struct {
 
 const Allocator = std.mem.Allocator;
 
+/// A condition with a time limit, which `std.Io.Condition` does not offer.
+/// Used under `StreamSlot.mutex`.
+const Signal = struct {
+    epoch: std.atomic.Value(u32) = .init(0),
+
+    fn broadcast(self: *Signal, io: std.Io) void {
+        _ = self.epoch.fetchAdd(1, .release);
+        io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+    }
+
+    /// Returns after a broadcast, at the deadline, or for no reason.
+    fn wait(self: *Signal, io: std.Io, mutex: *std.Io.Mutex, deadline: ?std.Io.Clock.Timestamp) void {
+        const epoch = self.epoch.load(.acquire);
+        mutex.unlock(io);
+        defer mutex.lockUncancelable(io);
+        const timeout: std.Io.Timeout = if (deadline) |d| .{ .deadline = d } else .none;
+        io.futexWaitTimeout(u32, &self.epoch.raw, epoch, timeout) catch {};
+    }
+};
+
 /// Per-stream completion slot. The owning call() thread allocates this on
 /// its stack, registers it with the mux, writes its request, then blocks on
 /// `cond` until the reader thread sets `end_stream` (or `err`).
 pub const StreamSlot = struct {
-    /// Concatenated DATA-frame payloads for this stream, gRPC 5-byte prefix
-    /// stripped. Built up by the reader thread; consumed by the caller after
-    /// `end_stream` is signaled.
+    /// The messages of this stream, decompressed, one after the other. Built
+    /// up by the reader thread; consumed by the caller after `end_stream` is
+    /// signaled.
     data: std.ArrayList(u8) = .empty,
+    /// A message of which only a part has arrived.
+    buffer: response.MessageBuffer = .{},
+    status: response.Status = .{},
     end_stream: bool = false,
     err: ?anyerror = null,
     mutex: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
+    cond: Signal = .{},
 
     pub fn deinit(self: *StreamSlot, allocator: Allocator) void {
         self.data.deinit(allocator);
+        self.buffer.deinit(allocator);
+    }
+
+    /// The server has ended the stream.
+    fn finish(self: *StreamSlot) void {
+        self.end_stream = true;
+        if (self.err != null) return;
+        self.status.result() catch |err| {
+            self.err = err;
+            return;
+        };
+        self.buffer.finish() catch |err| {
+            self.err = err;
+        };
     }
 };
 
@@ -42,6 +81,9 @@ pub const StreamSlot = struct {
 /// (closes quality R2 / #57). Caller MUST hold `slot.mutex` and is
 /// responsible for calling `slot.cond.broadcast` after this returns
 /// whenever `slot.end_stream` is true.
+///
+/// `payload` is the DATA without padding; messages may be cut anywhere. All
+/// messages of the stream together may have `max_recv_message_bytes`.
 ///
 /// Invariant: on ANY failure (bad prefix, over-cap, OOM) this sets
 /// BOTH `slot.err` and `slot.end_stream` — never just `err` — so a
@@ -53,30 +95,25 @@ pub fn deliverData(
     end: bool,
     max_recv_message_bytes: u32,
 ) void {
-    if (payload.len >= 5) {
-        if (transport.decodeGrpcPrefix(payload)) |prefix| {
-            const msg_len = prefix.msg_len;
-            const over_cap = msg_len > max_recv_message_bytes or
-                slot.data.items.len + msg_len > max_recv_message_bytes;
-            if (over_cap) {
-                slot.err = transport.TransportError.MessageTooLarge;
-                slot.end_stream = true;
-                return;
-            }
-            if (payload.len >= 5 + msg_len) {
-                slot.data.appendSlice(allocator, payload[5 .. 5 + msg_len]) catch |e| {
-                    slot.err = e;
-                    slot.end_stream = true;
-                    return;
-                };
-            }
-        } else |e| {
-            slot.err = e;
-            slot.end_stream = true;
-            return;
-        }
-    }
+    // It has failed already, or the server sends on after its end.
+    if (slot.end_stream) return;
+    takeMessages(slot, allocator, payload, max_recv_message_bytes) catch |err| {
+        slot.err = err;
+        slot.end_stream = true;
+        return;
+    };
     if (end) slot.end_stream = true;
+}
+
+fn takeMessages(slot: *StreamSlot, allocator: Allocator, payload: []const u8, max_bytes: u32) !void {
+    try slot.buffer.append(allocator, payload);
+    while (true) {
+        const room = max_bytes - slot.data.items.len;
+        const raw = try slot.buffer.next(room) orelse return;
+        const message = try slot.status.unpack(allocator, raw, room);
+        defer allocator.free(message);
+        try slot.data.appendSlice(allocator, message);
+    }
 }
 
 /// Compute the successor of a client-initiated stream id (odd,
@@ -101,6 +138,16 @@ pub const ClientMux = struct {
 
     streams: std.AutoHashMap(u31, *StreamSlot) = undefined,
     streams_mutex: std.Io.Mutex = .init,
+    /// Why the reader has stopped; no call can be answered after that.
+    /// Guarded by `streams_mutex`.
+    closed: ?anyerror = null,
+    /// Header table of the connection. Reader thread only.
+    decoder: hpack.Decoder,
+    /// Most time a call waits for its response, in nanoseconds; then it fails
+    /// with `error.DeadlineExceeded` and its stream is reset. 0 (default): no
+    /// limit. Waiting for send credit has its own limit,
+    /// `Transport.flow_credit_timeout_ns`. Set it before the first call.
+    call_timeout_ns: u64 = 0,
     /// Held from stream-id allocation until that stream's request is on the
     /// wire. RFC 7540 §5.1.1 requires new stream ids to appear in
     /// increasing order; without this, two callers could allocate 5 and 7
@@ -142,7 +189,9 @@ pub const ClientMux = struct {
             .compression = compression.Compression.init(allocator),
             .host = host_owned,
             .streams = std.AutoHashMap(u31, *StreamSlot).init(allocator),
+            .decoder = hpack.Decoder.init(allocator),
         };
+        self.decoder.max_list_bytes = transport.ADVERTISED_MAX_HEADER_LIST_SIZE;
         conn_owned = false;
         errdefer self.transport.deinit();
         errdefer self.streams.deinit();
@@ -179,6 +228,7 @@ pub const ClientMux = struct {
 
         self.transport.deinit();
         self.streams.deinit();
+        self.decoder.deinit();
         self.allocator.free(self.host);
         self.allocator.destroy(self);
     }
@@ -194,6 +244,7 @@ pub const ClientMux = struct {
     fn registerStream(self: *ClientMux, sid: u31, slot: *StreamSlot) !void {
         self.streams_mutex.lockUncancelable(self.io);
         defer self.streams_mutex.unlock(self.io);
+        if (self.closed) |err| return err;
         try self.streams.put(sid, slot);
     }
 
@@ -209,6 +260,8 @@ pub const ClientMux = struct {
     fn broadcastError(self: *ClientMux, err: anyerror) void {
         self.streams_mutex.lockUncancelable(self.io);
         defer self.streams_mutex.unlock(self.io);
+        // A call that registers from now on would wait for nobody.
+        self.closed = err;
         var it = self.streams.iterator();
         while (it.next()) |entry| {
             const slot = entry.value_ptr.*;
@@ -290,18 +343,58 @@ pub const ClientMux = struct {
         self.open_mutex.unlock(self.io);
         try write_result;
 
-        // Block until the reader thread signals end-of-stream or an error.
+        const deadline: ?std.Io.Clock.Timestamp = if (self.call_timeout_ns == 0) null else .fromNow(self.io, .{
+            .clock = .awake,
+            .raw = .fromNanoseconds(self.call_timeout_ns),
+        });
+        self.awaitEnd(&slot, deadline) catch |err| {
+            self.transport.writeRstStream(sid, 0x8); // CANCEL
+            return err;
+        };
+        if (slot.err) |e| return e;
+
+        const result = try self.allocator.dupe(u8, slot.data.items);
+        observability.endClientSpan(__obs_span, 0); // gRPC OK
+        return result;
+    }
+
+    /// Block until the reader thread signals end-of-stream or an error.
+    fn awaitEnd(self: *ClientMux, slot: *StreamSlot, deadline: ?std.Io.Clock.Timestamp) error{DeadlineExceeded}!void {
         slot.mutex.lockUncancelable(self.io);
         defer slot.mutex.unlock(self.io);
         while (!slot.end_stream) {
-            slot.cond.waitUncancelable(self.io, &slot.mutex);
+            if (deadline) |d| {
+                if (d.durationFromNow(self.io).raw.nanoseconds <= 0) return error.DeadlineExceeded;
+            }
+            slot.cond.wait(self.io, &slot.mutex, deadline);
         }
-        if (slot.err) |e| return e;
+    }
 
-        // Decompress and hand back to caller as an owned slice.
-        const result = try self.compression.decompressLimited(slot.data.items, compression_alg, self.transport.max_recv_message_bytes);
-        observability.endClientSpan(__obs_span, 0); // gRPC OK
-        return result;
+    /// Take in the header block that starts with `frame`. An error ends the
+    /// connection.
+    fn handleHeaders(self: *ClientMux, frame: transport.Transport.RawFrame) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const result = response.readHeaders(&self.transport, &self.decoder, frame, arena.allocator());
+        if (result) |_| {} else |err| if (err != error.HeaderListTooLarge) return err;
+
+        // streams_mutex -> slot.mutex, see the .DATA arm of `readerLoop`.
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        const slot = self.streams.get(frame.stream_id) orelse return;
+        slot.mutex.lockUncancelable(self.io);
+        defer slot.mutex.unlock(self.io);
+        if (slot.end_stream) return;
+        if (result) |fields| slot.status.read(fields) else |err| {
+            slot.err = err;
+            slot.end_stream = true;
+        }
+        if (frame.flags & http2.frame.FrameFlags.END_STREAM != 0) slot.finish();
+        if (!slot.end_stream) return;
+        slot.cond.broadcast(self.io);
+        // The answer is complete. A reset that follows it, as after an answer
+        // before the end of the request, does not change it.
+        _ = self.streams.remove(frame.stream_id);
     }
 };
 
@@ -344,10 +437,16 @@ fn readerLoop(self: *ClientMux) void {
                 // so a slot cannot be unregistered/freed by its owning call()
                 // while the reader is using it (fixes a stack-slot UAF). Lock
                 // order: streams_mutex -> slot.mutex, matching broadcastError.
+                const stripped = http2.frame.stripPadding(payload, flags, false) catch |err| {
+                    self.allocator.free(payload);
+                    self.broadcastError(err);
+                    return;
+                };
                 self.streams_mutex.lockUncancelable(self.io);
                 if (self.streams.get(sid)) |slot| {
                     slot.mutex.lockUncancelable(self.io);
-                    deliverData(slot, self.allocator, payload, end, self.transport.max_recv_message_bytes);
+                    deliverData(slot, self.allocator, stripped.body, false, self.transport.max_recv_message_bytes);
+                    if (end) slot.finish();
                     if (slot.end_stream) slot.cond.broadcast(self.io);
                     slot.mutex.unlock(self.io);
                 }
@@ -364,22 +463,11 @@ fn readerLoop(self: *ClientMux) void {
                 self.transport.maybeRefillRecvWindow(sid, data_len);
             },
             .HEADERS => {
-                const end = (flags & FF.END_STREAM) != 0;
-                if (end) {
-                    // streams_mutex -> slot.mutex (see .DATA arm): held across
-                    // the slot critical section so the owning call() cannot
-                    // unregister/free the stack slot mid-use.
-                    self.streams_mutex.lockUncancelable(self.io);
-                    if (self.streams.get(sid)) |slot| {
-                        slot.mutex.lockUncancelable(self.io);
-                        slot.end_stream = true;
-                        slot.cond.broadcast(self.io);
-                        slot.mutex.unlock(self.io);
-                    }
-                    self.streams_mutex.unlock(self.io);
-                }
-                // free(payload) stays outside the streams_mutex region.
-                self.allocator.free(payload);
+                defer self.allocator.free(payload);
+                self.handleHeaders(frame) catch |err| {
+                    self.broadcastError(err);
+                    return;
+                };
             },
             .SETTINGS => {
                 const is_ack = (flags & 0x1) != 0;
@@ -440,9 +528,8 @@ fn readerLoop(self: *ClientMux) void {
                 return;
             },
             .CONTINUATION => {
-                // We never expect fragmented response headers from the
-                // small trailer sets gRPC servers emit; treat as fatal
-                // rather than silently dropping header bytes (I5/#48).
+                // `handleHeaders` reads those that belong to a HEADERS frame;
+                // any other one is a connection error (§6.10).
                 self.allocator.free(payload);
                 self.broadcastError(error.ProtocolError);
                 return;

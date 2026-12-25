@@ -125,7 +125,12 @@ fn scenarioCompression(allocator: std.mem.Allocator, io: std.Io) !void {
         const resp = try client.call("/Passthrough", original, alg);
         defer allocator.free(resp);
 
-        if (!std.mem.eql(u8, resp, original)) {
+        // The handler returns the compressed request in a message that is not
+        // marked as compressed, so the client leaves it as it is.
+        var codec = compression.Compression.init(allocator);
+        const unpacked = try codec.decompressLimited(resp, alg, original.len);
+        defer allocator.free(unpacked);
+        if (!std.mem.eql(u8, unpacked, original)) {
             fatal("compression {s}: round-trip differs", .{@tagName(alg)});
         }
         std.log.info("    ok ({s})", .{@tagName(alg)});

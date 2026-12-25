@@ -1041,28 +1041,6 @@ fn validateTrailers(fields: []const hpack.Field) error{Malformed}!void {
     }
 }
 
-/// Strip §6.1/§6.2 padding (and, for HEADERS, the §6.2 priority block).
-/// Returns the remaining fragment, or a PROTOCOL_ERROR when the pad length
-/// does not fit the frame.
-fn stripPadding(payload: []const u8, flags: u8, has_priority: bool) error{ProtocolError}!struct { body: []const u8, priority: ?[5]u8 } {
-    const FF = http2.frame.FrameFlags;
-    var start: usize = 0;
-    var pad: usize = 0;
-    if (flags & FF.PADDED != 0) {
-        if (payload.len < 1) return error.ProtocolError;
-        pad = payload[0];
-        start = 1;
-    }
-    var priority: ?[5]u8 = null;
-    if (has_priority) {
-        if (payload.len < start + 5) return error.ProtocolError;
-        priority = payload[start..][0..5].*;
-        start += 5;
-    }
-    if (pad > payload.len - start) return error.ProtocolError;
-    return .{ .body = payload[start .. payload.len - pad], .priority = priority };
-}
-
 fn priorityDependency(p: [5]u8) u31 {
     return @intCast(std.mem.readInt(u32, p[0..4], .big) & 0x7FFF_FFFF);
 }
@@ -1298,7 +1276,7 @@ fn handleFrame(
             // SONNY-1838 / §5.1: DATA on a stream the peer already reset.
             if (trans.isStreamReset(sid)) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             if (sid > max_opened_sid.*) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
-            const stripped = stripPadding(payload, frame.flags, false) catch
+            const stripped = http2.frame.stripPadding(payload, frame.flags, false) catch
                 return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // Flow control counts the whole frame, padding included (§6.9.1).
             trans.maybeRefillRecvWindow(sid, @intCast(payload.len));
@@ -1320,7 +1298,7 @@ fn handleFrame(
             // SONNY-1838 / §5.1: HEADERS on a stream the peer already reset.
             const ignored = state.closed_by_us.contains(sid);
             if (!ignored and trans.isStreamReset(sid)) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
-            const stripped = stripPadding(payload, frame.flags, frame.flags & FF.PRIORITY != 0) catch
+            const stripped = http2.frame.stripPadding(payload, frame.flags, frame.flags & FF.PRIORITY != 0) catch
                 return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
 
             // Assemble the complete header block (I5 / #48).

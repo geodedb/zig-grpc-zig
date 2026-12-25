@@ -172,6 +172,25 @@ pub const Client = struct {
         try self.frame(.DATA, if (end_stream) FF.END_STREAM else 0, sid, bytes);
     }
 
+    /// Send `bytes` as DATA in full frames as the peer's windows allow.
+    pub fn body(self: *Client, sid: u31, bytes: []const u8, end_stream: bool) !void {
+        var stream_credit: i64 = self.peer_initial_window;
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (self.stream_credit.fetchRemove(sid)) |kv| stream_credit += kv.value;
+            const credit = @min(self.conn_credit, stream_credit);
+            const n: usize = @intCast(@max(0, @min(credit, @min(rest.len, 16 * 1024))));
+            if (n == 0) {
+                try self.step();
+                continue;
+            }
+            self.conn_credit -= @intCast(n);
+            stream_credit -= @intCast(n);
+            try self.data(sid, rest[0..n], end_stream and n == rest.len);
+            rest = rest[n..];
+        }
+    }
+
     pub fn windowUpdate(self: *Client, sid: u31, increment: u32) !void {
         var payload: [4]u8 = undefined;
         std.mem.writeInt(u32, &payload, increment, .big);
@@ -205,7 +224,7 @@ pub const Client = struct {
         }
     }
 
-    fn response(self: *Client, sid: u31) !*Response {
+    pub fn response(self: *Client, sid: u31) !*Response {
         const gop = try self.responses.getOrPut(self.a, sid);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         return gop.value_ptr;
