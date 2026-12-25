@@ -208,3 +208,23 @@ test "a request that names two encodings is malformed" {
     try client.headers(1, "/Check", &.{ .{ "grpc-encoding", "gzip" }, .{ "grpc-encoding", "identity" } }, false);
     try testing.expectEqual(transport.HTTP2_ERROR_PROTOCOL_ERROR, try client.awaitReset(1));
 }
+
+test "requests that cannot be unpacked give their buffer back" {
+    const s = try TestServer.create();
+    for (handlers) |h| try s.handlers.append(s.allocator, h);
+    s.max_conn_buffered_bytes = 64 * 1024;
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    var client = try support.Client.connect(ts.server.server.socket.address);
+    defer client.deinit();
+    // Together more than the connection may have buffered.
+    const garbage = try support.grpcMessage(allocator, "g" ** 30_000);
+    defer allocator.free(garbage);
+    garbage[0] = 1;
+    for (0..5) |i| {
+        const sid: u31 = @intCast(2 * i + 1);
+        try client.headers(sid, "/Check", &.{.{ "grpc-encoding", "gzip" }}, false);
+        try client.body(sid, garbage, true);
+        try testing.expectEqual(@as(?u8, 13), (try client.await(sid)).status);
+    }
+}

@@ -41,11 +41,19 @@ fn countHandler(_: []const u8, _: []const u8, trans: *transport.Transport, _: st
     try trans.writeMessage("");
 }
 
+var handler_ended: std.atomic.Value(bool) = .init(false);
+
+fn watchedHandler(request: []const u8, method: []const u8, trans: *transport.Transport, a: std.mem.Allocator) anyerror!void {
+    defer handler_ended.store(true, .release);
+    return largeHandler(request, method, trans, a);
+}
+
 fn startServer(credit_timeout_ns: u64) !TestServer {
     const s = try TestServer.create();
     try s.handlers.append(s.allocator, .{ .name = "/Large", .handler_fn = largeHandler });
     try s.handlers.append(s.allocator, .{ .name = "/Stream", .handler_fn = streamHandler });
     try s.handlers.append(s.allocator, .{ .name = "/Count", .handler_fn = countHandler });
+    try s.handlers.append(s.allocator, .{ .name = "/Watched", .handler_fn = watchedHandler });
     s.flow_credit_timeout_ns = credit_timeout_ns;
     return TestServer.start(s);
 }
@@ -324,5 +332,40 @@ test "a request that is reset while it is queued does not run" {
         try c.windowUpdate(0, 1 << 20);
         try testing.expectEqual(@as(?u8, 0), (try c.await(sid + 2)).status);
         try testing.expectEqual(1, counted.load(.monotonic));
+    }
+}
+
+fn disconnect(c: *Client) !void {
+    _ = std.c.shutdown(c.stream.socket.handle, 2);
+}
+
+/// DATA belongs to a stream, so this ends the connection.
+fn breakProtocol(c: *Client) !void {
+    try c.data(0, "x", false);
+    while (c.goaway == null) try c.step();
+}
+
+test "a response that waits for credit ends with its connection" {
+    for ([_]*const fn (*Client) anyerror!void{ disconnect, breakProtocol }, 0..) |end, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        handler_ended.store(false, .monotonic);
+        counted.store(0, .monotonic);
+        // Without a limit only the end of the connection wakes the handler.
+        var ts = try startServer(0);
+        defer ts.deinit();
+        var c = try connect(&ts);
+        defer c.deinit();
+        try sendRequest(&c, 1, "/Watched", 100_000);
+        while (try received(&c, 1) < window) try c.step();
+        // These wait in the queue, and are dropped.
+        try sendRequest(&c, 3, "/Count", 0);
+        try c.headers(2001, "/Count", &.{.{ "grpc-encoding", "gzip" }}, false);
+        try c.data(2001, "\x01\x00\x00\x00\x04zzzz", true);
+        try end(&c);
+        for (0..1000) |_| {
+            if (handler_ended.load(.acquire)) break;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.TestTimeout;
+        try testing.expectEqual(0, counted.load(.monotonic));
     }
 }
