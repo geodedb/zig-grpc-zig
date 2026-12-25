@@ -2911,24 +2911,44 @@ pub const Transport = struct {
         method_path: []const u8,
         options: RequestOptions,
     ) !void {
-        const headers_bytes = try writeRequestHeadersWithMetadata(
-            self.allocator,
-            method_path,
-            self.authority,
-            options.metadata,
-        );
-        defer self.allocator.free(headers_bytes);
+        const request = try self.prepareRequest(message, method_path, options);
+        defer request.deinit(self.allocator);
+        try self.openRequest(stream_id, request);
+        try self.finishRequest(stream_id, request, options.reader);
+    }
 
-        const grpc_frame = try self.allocator.alloc(u8, 5 + message.len);
-        defer self.allocator.free(grpc_frame);
-        encodeGrpcPrefix(grpc_frame[0..5], @intCast(message.len));
-        grpc_frame[0] = @intFromBool(options.compressed);
-        @memcpy(grpc_frame[5..], message);
+    /// The octets of a request, made before its stream is opened.
+    pub const PreparedRequest = struct {
+        headers: []u8,
+        body: []u8,
 
+        pub fn deinit(self: PreparedRequest, allocator: std.mem.Allocator) void {
+            allocator.free(self.headers);
+            allocator.free(self.body);
+        }
+    };
+
+    pub fn prepareRequest(self: *Transport, message: []const u8, method_path: []const u8, options: RequestOptions) !PreparedRequest {
+        const headers = try writeRequestHeadersWithMetadata(self.allocator, method_path, self.authority, options.metadata);
+        errdefer self.allocator.free(headers);
+        const body = try self.allocator.alloc(u8, 5 + message.len);
+        encodeGrpcPrefix(body[0..5], @intCast(message.len));
+        body[0] = @intFromBool(options.compressed);
+        @memcpy(body[5..], message);
+        return .{ .headers = headers, .body = body };
+    }
+
+    /// Send the HEADERS. Streams have to be opened in the order of their ids.
+    pub fn openRequest(self: *Transport, stream_id: u31, request: PreparedRequest) !void {
         try self.trackRequest(stream_id);
         errdefer self.untrackStream(stream_id);
-        try self.writeFrame(.HEADERS, http2.frame.FrameFlags.END_HEADERS, stream_id, headers_bytes);
-        try request_body.send(self, stream_id, grpc_frame, options.reader);
+        try self.writeFrame(.HEADERS, http2.frame.FrameFlags.END_HEADERS, stream_id, request.headers);
+    }
+
+    /// Send the DATA after `openRequest`.
+    pub fn finishRequest(self: *Transport, stream_id: u31, request: PreparedRequest, reader: request_body.Reader) !void {
+        errdefer self.untrackStream(stream_id);
+        try request_body.send(self, stream_id, request.body, reader);
         self.noteStreamEnd(stream_id, .sent);
     }
 };
