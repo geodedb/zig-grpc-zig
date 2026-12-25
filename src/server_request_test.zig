@@ -150,3 +150,64 @@ test "bytes buffered for incomplete requests are bounded per connection" {
     try c.data(7, small, true);
     try testing.expectEqualStrings(small[5..], (try c.await(7)).message());
 }
+
+test "frames that cross the server's stream reset leave the connection up" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "after");
+    defer c.a.free(m);
+
+    // Not a valid request: the server resets stream 1.
+    try c.headers(1, "/A", &.{.{ "Upper", "case" }}, false);
+    // Sent before the client can know. The trailers add an entry to the
+    // header table that the next request refers to.
+    try c.data(1, "ignored", false);
+    var trailers: std.ArrayList(u8) = .empty;
+    defer trailers.deinit(c.a);
+    try trailers.appendSlice(c.a, &(.{ 0x44, 0x02 } ++ "/B".*)); // :path, indexed
+    try c.frame(.HEADERS, support.FF.END_HEADERS | support.FF.END_STREAM, 1, trailers.items);
+
+    var block: std.ArrayList(u8) = .empty;
+    defer block.deinit(c.a);
+    try support.appendField(c.a, &block, ":method", "POST");
+    try support.appendField(c.a, &block, ":scheme", "http");
+    try block.append(c.a, 0xbe); // newest table entry
+    try support.appendField(c.a, &block, "content-type", "application/grpc");
+    try c.frame(.HEADERS, support.FF.END_HEADERS, 3, block.items);
+    try c.data(3, m, true);
+
+    try testing.expectEqualStrings("/B|after", (try c.await(3)).message());
+    try testing.expectEqual(@as(?u32, transport.HTTP2_ERROR_PROTOCOL_ERROR), (try c.await(1)).rst);
+    try testing.expectEqual(@as(?u32, null), c.goaway);
+}
+
+test "a refused call is reset and its remaining frames are ignored" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const one = try support.grpcMessage(c.a, "one");
+    defer c.a.free(one);
+
+    try c.headers(1, "/A", &.{}, false);
+    try c.data(1, one, false);
+    try c.data(1, one, false);
+    try testing.expectEqual(@as(?u8, 12), (try c.await(1)).status);
+    try testing.expectEqual(transport.HTTP2_ERROR_NO_ERROR, try c.awaitReset(1));
+    // More than the connection window in total: it must be given back.
+    const chunk = try c.a.alloc(u8, 16 * 1024);
+    defer c.a.free(chunk);
+    @memset(chunk, 0);
+    var sent: usize = 0;
+    while (sent < 2 * 1024 * 1024) : (sent += chunk.len) {
+        while (c.conn_credit < chunk.len) try c.step();
+        c.conn_credit -= @intCast(chunk.len);
+        try c.data(1, chunk, false);
+    }
+    try c.data(1, "", true);
+    try c.headers(3, "/A", &.{}, false);
+    try c.data(3, one, true);
+    try testing.expectEqualStrings("/A|one", (try c.await(3)).message());
+}

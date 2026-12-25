@@ -267,6 +267,14 @@ pub const Client = struct {
         return self.response(sid);
     }
 
+    /// Read until `sid` was reset; its error code.
+    pub fn awaitReset(self: *Client, sid: u31) !u32 {
+        while (true) {
+            if ((try self.response(sid)).rst) |code| return code;
+            try self.step();
+        }
+    }
+
     /// Read until the server closed the connection.
     pub fn awaitClose(self: *Client) !void {
         while (true) self.step() catch |err| switch (err) {

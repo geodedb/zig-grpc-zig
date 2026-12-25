@@ -79,6 +79,7 @@ pub const HTTP2_ERROR_FLOW_CONTROL_ERROR: u32 = 0x03;
 pub const HTTP2_ERROR_STREAM_CLOSED: u32 = 0x05;
 pub const HTTP2_ERROR_REFUSED_STREAM: u32 = 0x07;
 pub const HTTP2_ERROR_COMPRESSION_ERROR: u32 = 0x09;
+pub const HTTP2_ERROR_ENHANCE_YOUR_CALM: u32 = 0x0b;
 
 /// RFC 7540 §6.9.2 default initial window size for both connection and
 /// new streams. Until the peer sends SETTINGS we assume this value.
@@ -435,8 +436,8 @@ pub const Transport = struct {
     /// calls).
     stream_send_windows: []i32 = &[_]i32{},
     stream_recv_windows: []i32 = &[_]i32{},
-    /// SONNY-1838: per-stream "the peer sent RST_STREAM for this stream"
-    /// flags, parallel to the window arrays and bounded the same way
+    /// SONNY-1838: per-stream "this stream was reset" flags, by the peer or
+    /// by us, parallel to the window arrays and bounded the same way
     /// (MAX_TRACKED_STREAMS; ids beyond it are simply not tracked, which is
     /// safe — the reader still keeps the connection alive). Set under
     /// `flow_mutex` by the connection's reader thread via `markStreamReset`

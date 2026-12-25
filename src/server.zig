@@ -908,9 +908,6 @@ const OpenStream = struct {
     /// are assembled into gRPC messages.
     is_grpc: bool = false,
     is_head: bool = false,
-    /// The call was refused and the client has its status. What it still
-    /// sends on the stream is counted for flow control and dropped.
-    answered: bool = false,
 };
 
 /// Reader-side connection/stream error. `code` is the HTTP/2 error code.
@@ -1067,7 +1064,9 @@ fn readFrames(ctx: *ConnReader) !void {
     // reader whenever credit arrives, so it never parks on flow control.
     var pending_bodies = std.AutoHashMap(u31, usize).init(allocator);
     defer pending_bodies.deinit();
-    var state: ReaderState = .{ .open = &open, .pending_bodies = &pending_bodies };
+    var closed_by_us = std.AutoHashMap(u31, void).init(allocator);
+    defer closed_by_us.deinit();
+    var state: ReaderState = .{ .open = &open, .pending_bodies = &pending_bodies, .closed_by_us = &closed_by_us };
 
     // SONNY-1838: highest client-initiated stream id this connection has ever
     // opened. Client stream ids increase monotonically (§5.1.1), so an id
@@ -1078,6 +1077,7 @@ fn readFrames(ctx: *ConnReader) !void {
     while (!ctx.shutdown.load(.acquire)) {
         const frame = try trans.readFrame();
         defer allocator.free(frame.payload);
+        const highest_before = max_opened_sid;
         const fault = try handleFrame(ctx, frame, &decoder, &state, &max_opened_sid);
         if (fault) |f| {
             if (f.connection) {
@@ -1086,9 +1086,9 @@ fn readFrames(ctx: *ConnReader) !void {
                 return transport.TransportError.ProtocolError;
             }
             // Stream error: reset the stream, forget it, keep the connection.
-            trans.writeRstStream(frame.stream_id, f.code);
-            trans.markStreamReset(frame.stream_id);
-            dropStream(ctx, &state, frame.stream_id);
+            const client_may_send = !endsStream(frame) and
+                (open.contains(frame.stream_id) or frame.stream_id > highest_before);
+            try closeStream(ctx, &state, frame.stream_id, f.code, client_may_send);
         }
     }
 }
@@ -1096,10 +1096,39 @@ fn readFrames(ctx: *ConnReader) !void {
 const ReaderState = struct {
     open: *std.AutoHashMap(u31, OpenStream),
     pending_bodies: *std.AutoHashMap(u31, usize),
+    /// Streams we reset while the client was still sending. Frames that were
+    /// on their way are ignored (§5.1), except that they count for flow
+    /// control and header compression. An entry goes when the client ends or
+    /// resets the stream. Streams the client reset are not in here: a frame
+    /// on one of those is an error.
+    closed_by_us: *std.AutoHashMap(u31, void),
 };
+
+/// Bound on `ReaderState.closed_by_us`.
+const MAX_CLOSED_BY_US = 1024;
+
+fn endsStream(frame: transport.Transport.RawFrame) bool {
+    const FT = http2.frame.FrameType;
+    if (frame.frame_type != @intFromEnum(FT.DATA) and frame.frame_type != @intFromEnum(FT.HEADERS)) return false;
+    return frame.flags & http2.frame.FrameFlags.END_STREAM != 0;
+}
+
+/// Reset a stream and forget it; the connection stays.
+fn closeStream(ctx: *ConnReader, state: *ReaderState, sid: u31, code: u32, client_may_send: bool) !void {
+    ctx.trans.writeRstStream(sid, code);
+    ctx.trans.markStreamReset(sid);
+    dropStream(ctx, state, sid);
+    if (!client_may_send) return;
+    if (state.closed_by_us.count() >= MAX_CLOSED_BY_US) {
+        ctx.trans.emitGoaway(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
+        return transport.TransportError.ProtocolError;
+    }
+    try state.closed_by_us.put(sid, {});
+}
 
 /// Forget an open stream and give back what it held.
 fn dropStream(ctx: *ConnReader, state: *ReaderState, sid: u31) void {
+    if (state.pending_bodies.remove(sid)) _ = ctx.active_streams.fetchSub(1, .release);
     const kv = state.open.fetchRemove(sid) orelse return;
     var st = kv.value;
     discardBody(ctx, &st);
@@ -1111,26 +1140,29 @@ fn discardBody(ctx: *ConnReader, st: *OpenStream) void {
     st.body.clearAndFree(ctx.server.allocator);
 }
 
-/// Answer an open call with a non-OK status before its request is complete.
-/// The stream stays in the map until the client ends it.
-fn refuse(ctx: *ConnReader, st: *OpenStream, code: u8, message: []const u8) void {
-    discardBody(ctx, st);
-    st.answered = true;
-    ctx.trans.endStreamWithStatus(st.req.stream_id, code, message) catch {};
+/// Why a call is answered before its request is complete.
+const Refusal = struct { status: u8, message: []const u8 };
+
+/// Answer an open call with a non-OK status. `ended`: the client has sent
+/// everything; otherwise it is told to stop (§8.1).
+fn refuse(ctx: *ConnReader, state: *ReaderState, sid: u31, refusal: Refusal, ended: bool) !void {
+    ctx.trans.endStreamWithStatus(sid, refusal.status, refusal.message) catch {};
+    if (ended) return dropStream(ctx, state, sid);
+    try closeStream(ctx, state, sid, transport.HTTP2_ERROR_NO_ERROR, true);
 }
 
 /// Add DATA to its stream's body. The call is refused when it brings a second
 /// message or when the connection holds too many bytes already.
-fn receiveBody(ctx: *ConnReader, st: *OpenStream, data: []const u8) !void {
+fn receiveBody(ctx: *ConnReader, st: *OpenStream, data: []const u8) !?Refusal {
     const trans = ctx.trans;
     const sid = st.req.stream_id;
     if (ctx.buffered.load(.acquire) + data.len > ctx.server.max_conn_buffered_bytes) {
         std.log.warn("connection holds too many request bytes; refusing stream {d}", .{sid});
-        return refuse(ctx, st, GRPC_STATUS_RESOURCE_EXHAUSTED, "too many request bytes in flight");
+        return .{ .status = GRPC_STATUS_RESOURCE_EXHAUSTED, .message = "too many request bytes in flight" };
     }
     try st.body.appendSlice(ctx.server.allocator, data);
     _ = ctx.buffered.fetchAdd(data.len, .acq_rel);
-    if (st.body.items.len < 5) return;
+    if (st.body.items.len < 5) return null;
 
     const prefix = transport.decodeGrpcPrefix(st.body.items) catch
         return transport.TransportError.Http2Error;
@@ -1141,7 +1173,8 @@ fn receiveBody(ctx: *ConnReader, st: *OpenStream, data: []const u8) !void {
         return err;
     };
     if (st.body.items.len > 5 + @as(usize, prefix.msg_len))
-        refuse(ctx, st, GRPC_STATUS_UNIMPLEMENTED, "a call takes one request message");
+        return .{ .status = GRPC_STATUS_UNIMPLEMENTED, .message = "a call takes one request message" };
+    return null;
 }
 
 fn connFault(code: u32) ?H2Fault {
@@ -1174,6 +1207,11 @@ fn handleFrame(
     switch (frame.frame_type) {
         @intFromEnum(FT.DATA) => {
             if (sid == 0) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
+            if (state.closed_by_us.contains(sid)) {
+                trans.maybeRefillRecvWindow(0, @intCast(payload.len));
+                if (endsStream(frame)) _ = state.closed_by_us.remove(sid);
+                return null;
+            }
             // SONNY-1838 / §5.1: DATA on a stream the peer already reset.
             if (trans.isStreamReset(sid)) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             if (sid > max_opened_sid.*) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
@@ -1185,14 +1223,20 @@ fn handleFrame(
             const data = stripped.body;
             st.data_len += data.len;
 
-            if (st.is_grpc and !st.answered and data.len > 0) try receiveBody(ctx, st, data);
+            if (st.is_grpc and data.len > 0) {
+                if (try receiveBody(ctx, st, data)) |refusal| {
+                    try refuse(ctx, state, sid, refusal, endsStream(frame));
+                    return null;
+                }
+            }
             if (frame.flags & FF.END_STREAM != 0) return finishStream(ctx, state, sid);
             return null;
         },
         @intFromEnum(FT.HEADERS) => {
             if (sid == 0 or sid % 2 == 0) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // SONNY-1838 / §5.1: HEADERS on a stream the peer already reset.
-            if (trans.isStreamReset(sid)) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
+            const ignored = state.closed_by_us.contains(sid);
+            if (!ignored and trans.isStreamReset(sid)) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             const stripped = stripPadding(payload, frame.flags, frame.flags & FF.PRIORITY != 0) catch
                 return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
 
@@ -1216,6 +1260,11 @@ fn handleFrame(
                 error.OutOfMemory => return error.OutOfMemory,
             };
             const end_stream = frame.flags & FF.END_STREAM != 0;
+            if (ignored) {
+                max_opened_sid.* = @max(max_opened_sid.*, sid);
+                if (end_stream) _ = state.closed_by_us.remove(sid);
+                return null;
+            }
 
             if (open.getPtr(sid)) |_| {
                 // A second HEADERS on an open stream is the trailer block: it
@@ -1280,6 +1329,7 @@ fn handleFrame(
         },
         @intFromEnum(FT.WINDOW_UPDATE) => {
             if (payload.len != 4) return connFault(transport.HTTP2_ERROR_FRAME_SIZE_ERROR);
+            if (state.closed_by_us.contains(sid)) return null;
             if (sid > max_opened_sid.*) return connFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // THE fix (SONNY-1560): this runs even while a handler is parked
             // in `reserveSendCredit` writing a response.
@@ -1319,7 +1369,7 @@ fn handleFrame(
             // with `error.StreamReset` and a still-queued RPC is skipped.
             trans.markStreamReset(sid);
             dropStream(ctx, state, sid);
-            if (state.pending_bodies.remove(sid)) _ = ctx.active_streams.fetchSub(1, .release);
+            _ = state.closed_by_us.remove(sid);
             return null;
         },
         @intFromEnum(FT.PUSH_PROMISE) => {
@@ -1343,7 +1393,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
         if (cl != st.data_len) return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
     }
     var done = state.open.fetchRemove(sid).?.value;
-    if (done.is_grpc and !done.answered and isOneMessage(done.body.items)) {
+    if (done.is_grpc and isOneMessage(done.body.items)) {
         errdefer {
             discardBody(ctx, &done);
             _ = ctx.active_streams.fetchSub(1, .release);
@@ -1358,9 +1408,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
     // The request ended without a complete gRPC message. Every request
     // gets a response (§8.1), so answer it here; none of these writes waits
     // for flow-control credit, so the reader stays responsive.
-    if (done.answered) {
-        // It has its answer already.
-    } else if (done.is_grpc) {
+    if (done.is_grpc) {
         const why = if (had_bytes) "request ended inside a message" else "request ended without a message";
         ctx.trans.endStreamWithStatus(sid, 13, why) catch {};
     } else if (done.is_head) {
