@@ -423,6 +423,22 @@ pub const GrpcServer = struct {
     /// Accept errors without a name in a row that end `start`.
     const MAX_UNEXPECTED_ACCEPT_ERRORS = 20;
 
+    /// Accept errors since the last connection.
+    const AcceptErrors = struct {
+        total: u32 = 0,
+        /// Those without a name, in a row.
+        unexpected: u32 = 0,
+
+        /// See `acceptRetryPauseMs`.
+        fn next(self: *AcceptErrors, err: net.Server.AcceptError) ?u32 {
+            self.total +|= 1;
+            if (err != error.Unexpected) {
+                self.unexpected = 0;
+            } else self.unexpected += 1;
+            return acceptRetryPauseMs(err, self.unexpected);
+        }
+    };
+
     /// What to do about an accept error: null ends `start` with the error,
     /// otherwise retry after that many milliseconds.
     fn acceptRetryPauseMs(err: net.Server.AcceptError, unexpected_in_a_row: u32) ?u32 {
@@ -437,7 +453,7 @@ pub const GrpcServer = struct {
             => ACCEPT_RETRY_PAUSE_MS,
             // Network errors of the new connection end up here on Linux, but
             // so does a listener that somebody closed.
-            error.Unexpected => if (unexpected_in_a_row < MAX_UNEXPECTED_ACCEPT_ERRORS) ACCEPT_RETRY_PAUSE_MS else null,
+            error.Unexpected => if (unexpected_in_a_row <= MAX_UNEXPECTED_ACCEPT_ERRORS) ACCEPT_RETRY_PAUSE_MS else null,
             error.SocketNotListening, error.Canceled => null,
         };
     }
@@ -465,17 +481,16 @@ pub const GrpcServer = struct {
         }
 
         var refused: usize = 0;
-        var errors_in_a_row: u32 = 0;
+        var errors: AcceptErrors = .{};
         while (!self.stopping.load(.acquire)) {
             const stream_ = self.server.accept(self.io) catch |err| {
                 if (self.stopping.load(.acquire)) return;
-                const pause_ms = acceptRetryPauseMs(err, errors_in_a_row) orelse return err;
-                if (errors_in_a_row % 100 == 0) std.log.warn("accept failed, retrying: {}", .{err});
-                errors_in_a_row += 1;
+                if (errors.total % 100 == 0) std.log.warn("accept failed: {}", .{err});
+                const pause_ms = errors.next(err) orelse return err;
                 if (pause_ms > 0) try self.io.sleep(.fromMilliseconds(pause_ms), .awake);
                 continue;
             };
-            errors_in_a_row = 0;
+            errors = .{};
             self.connections.reap(self.io);
             if (self.max_conns_per_addr > 0 and
                 self.connections.countFrom(self.io, stream_.socket.address) >= self.max_conns_per_addr)
@@ -1635,4 +1650,15 @@ fn enqueue(ctx: *ConnReader, request: PendingRequest) void {
         "server request queue full",
     ) catch {};
     ctx.release(request.buffer);
+}
+
+test "only unexpected accept errors in a row end the accept loop" {
+    const max = GrpcServer.MAX_UNEXPECTED_ACCEPT_ERRORS;
+    var errors: GrpcServer.AcceptErrors = .{};
+    for (0..max) |_| try std.testing.expect(errors.next(error.ProcessFdQuotaExceeded) != null);
+    for (0..max) |_| try std.testing.expect(errors.next(error.Unexpected) != null);
+    // Another error in between starts the count again.
+    try std.testing.expect(errors.next(error.ConnectionAborted) != null);
+    for (0..max) |_| try std.testing.expect(errors.next(error.Unexpected) != null);
+    try std.testing.expectEqual(null, errors.next(error.Unexpected));
 }
