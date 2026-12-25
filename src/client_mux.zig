@@ -141,7 +141,8 @@ pub const ClientMux = struct {
     streams_mutex: std.Io.Mutex = .init,
     peer: net.IpAddress,
     warned_of_clear_token: std.atomic.Value(bool) = .init(false),
-    /// Why the reader has stopped; no call can be answered after that.
+    /// Why no new call is possible: the server has said GOAWAY, or the reader
+    /// has stopped.
     /// Guarded by `streams_mutex`.
     closed: ?anyerror = null,
     /// Header table of the connection. Reader thread only.
@@ -265,7 +266,7 @@ pub const ClientMux = struct {
         self.streams_mutex.lockUncancelable(self.io);
         defer self.streams_mutex.unlock(self.io);
         // A call that registers from now on would wait for nobody.
-        self.closed = err;
+        if (self.closed == null) self.closed = err;
         var it = self.streams.iterator();
         while (it.next()) |entry| {
             const slot = entry.value_ptr.*;
@@ -277,7 +278,28 @@ pub const ClientMux = struct {
         }
     }
 
-    /// Issue a unary RPC. Thread-safe — multiple threads can call this
+    /// The server takes no new calls (RFC 7540 §6.8). Those above `last` were
+    /// not processed and end with `error.GoAway`; the others go on.
+    fn goAway(self: *ClientMux, last: u31) void {
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        self.closed = error.GoAway;
+        var it = self.streams.iterator();
+        while (it.next()) |entry| {
+            if (entry.key_ptr.* <= last) continue;
+            const slot = entry.value_ptr.*;
+            slot.mutex.lockUncancelable(self.io);
+            defer slot.mutex.unlock(self.io);
+            if (slot.end_stream) continue;
+            slot.err = error.GoAway;
+            slot.end_stream = true;
+            slot.cond.broadcast(self.io);
+        }
+    }
+
+    /// Issue a unary RPC. `error.GoAway` means that the server has not
+    /// processed the call, so it can be repeated on another connection.
+    /// Thread-safe — multiple threads can call this
     /// concurrently on the same `ClientMux`. Each call gets a fresh stream
     /// id and waits on its own completion slot.
     ///
@@ -534,9 +556,12 @@ fn readerLoop(self: *ClientMux) void {
                 self.allocator.free(payload);
             },
             .GOAWAY => {
-                self.allocator.free(payload);
-                self.broadcastError(error.GoAway);
-                return;
+                defer self.allocator.free(payload);
+                if (payload.len < 8) {
+                    self.broadcastError(error.ProtocolError);
+                    return;
+                }
+                self.goAway(@truncate(std.mem.readInt(u32, payload[0..4], .big)));
             },
             .CONTINUATION => {
                 // `handleHeaders` reads those that belong to a HEADERS frame;

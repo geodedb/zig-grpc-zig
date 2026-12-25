@@ -289,10 +289,133 @@ test "a call after the end of the connection fails at once" {
     {
         const c = try mux_mod.ClientMux.init(testing.allocator, testing.io, "127.0.0.1", server.port());
         defer c.deinit();
-        // The reader ends on its own after the GOAWAY.
+        // The reader takes in the GOAWAY on its own.
         try testing.io.sleep(.fromMilliseconds(300), .awake);
         c.call_timeout_ns = 3 * std.time.ns_per_s;
         try testing.expectError(error.GoAway, c.call("/M", "x", .none));
+    }
+    try server.finish();
+}
+
+fn goaway(p: *Peer, last: u31) !void {
+    var payload = [_]u8{0} ** 8;
+    std.mem.writeInt(u32, payload[0..4], last, .big);
+    try p.frame(.GOAWAY, 0, 0, &payload);
+}
+
+fn answerAfterGoawayScript(p: *Peer) anyerror!void {
+    const sid = try awaitRequest(p);
+    try goaway(p, std.math.maxInt(u31));
+    try goaway(p, sid);
+    try respond(p, sid, "answer");
+}
+
+fn notProcessedScript(p: *Peer) anyerror!void {
+    _ = try awaitRequest(p);
+    try goaway(p, 0);
+}
+
+test "a server that goes away still answers the calls it has taken" {
+    try expectBoth(answerAfterGoawayScript, .{}, "x", "answer");
+    try expectBoth(notProcessedScript, .{}, "x", error.GoAway);
+}
+
+fn twoCallsScript(p: *Peer) anyerror!void {
+    // The ids of the first two calls of a ClientMux.
+    while (!(try p.response(3)).ended or !(try p.response(5)).ended) try p.step();
+    try goaway(p, 5);
+    try goaway(p, 3);
+    try respond(p, 3, "first");
+}
+
+const MuxCall = struct {
+    mux: *mux_mod.ClientMux,
+    result: anyerror![]u8 = error.NotRun,
+
+    fn run(self: *MuxCall) void {
+        self.result = self.mux.call("/M", "x", .none);
+    }
+};
+
+test "ClientMux ends only the calls above the last stream id" {
+    var server: ScriptedServer = undefined;
+    try server.start(twoCallsScript, .{});
+    {
+        const c = try mux_mod.ClientMux.init(testing.allocator, testing.io, "127.0.0.1", server.port());
+        defer c.deinit();
+        c.call_timeout_ns = 10 * std.time.ns_per_s;
+        var calls = [_]MuxCall{ .{ .mux = c }, .{ .mux = c } };
+        var threads: [2]std.Thread = undefined;
+        for (&threads, &calls) |*t, *k| t.* = try std.Thread.spawn(.{}, MuxCall.run, .{k});
+        for (threads) |t| t.join();
+        defer for (calls) |k| if (k.result) |r| testing.allocator.free(r) else |_| {};
+
+        var answered: u32 = 0;
+        for (calls) |k| {
+            if (k.result) |r| {
+                try testing.expectEqualStrings("first", r);
+                answered += 1;
+            } else |err| try testing.expectEqual(error.GoAway, err);
+        }
+        try testing.expectEqual(@as(u32, 1), answered);
+        try testing.expectError(error.GoAway, c.call("/M", "x", .none));
+    }
+    try server.finish();
+}
+
+fn cutOff(comptime bytes: []const u8) ScriptedServer.Script {
+    return struct {
+        fn run(p: *Peer) anyerror!void {
+            const sid = try awaitRequest(p);
+            try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
+            try support.writeAll(p.io, p.stream, bytes);
+        }
+    }.run;
+}
+
+test "the time limit also ends the wait for the rest of a frame" {
+    // A frame header, and a DATA frame of 100 bytes, that stop in the middle.
+    inline for (.{ "\x00\x00\x64\x00", "\x00\x00\x64\x00\x00\x00\x00\x00\x01abc" }) |bytes| {
+        inline for (.{ client_mod.GrpcClient, mux_mod.ClientMux }) |C| {
+            var server: ScriptedServer = undefined;
+            try server.start(cutOff(bytes), .{});
+            {
+                var c = try C.init(testing.allocator, testing.io, "127.0.0.1", server.port());
+                defer c.deinit();
+                c.call_timeout_ns = 300 * std.time.ns_per_ms;
+                try testing.expectError(error.DeadlineExceeded, c.call("/M", "x", .none));
+            }
+            try server.finish();
+        }
+    }
+}
+
+fn noCallScript(p: *Peer) anyerror!void {
+    if (awaitRequest(p)) |_| return error.TestUnexpectedRequest else |err| switch (err) {
+        error.EndOfStream, error.ConnectionResetByPeer => {},
+        else => return err,
+    }
+}
+
+test "GrpcClient refuses a time limit it cannot keep" {
+    const Tls = struct {
+        fn read(_: *anyopaque, _: []u8) anyerror!usize {
+            return 0;
+        }
+        fn write(_: *anyopaque, data: []const u8) anyerror!usize {
+            return data.len;
+        }
+        fn close(_: *anyopaque) void {}
+    };
+    var server: ScriptedServer = undefined;
+    try server.start(noCallScript, .{});
+    {
+        var c = try client_mod.GrpcClient.init(testing.allocator, testing.io, "127.0.0.1", server.port());
+        defer c.deinit();
+        var ctx: u8 = 0;
+        c.transport.tls_io = .{ .ctx = &ctx, .read_fn = Tls.read, .write_fn = Tls.write, .close_fn = Tls.close };
+        c.call_timeout_ns = std.time.ns_per_s;
+        try testing.expectError(error.DeadlineUnsupported, c.call("/M", "x", .none));
     }
     try server.finish();
 }

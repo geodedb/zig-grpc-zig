@@ -40,7 +40,8 @@ pub const GrpcClient = struct {
     decoder: hpack.Decoder,
     /// Most time one call may take, in nanoseconds; then it fails with
     /// `error.DeadlineExceeded`. 0 (default): no limit. The connection cannot
-    /// be used for further calls after that.
+    /// be used for further calls after that. With TLS a limit is
+    /// `error.DeadlineUnsupported`: `TlsIo` can only wait without limit.
     call_timeout_ns: u64 = 0,
     peer: net.IpAddress,
     warned_of_clear_token: bool = false,
@@ -105,6 +106,7 @@ pub const GrpcClient = struct {
         metadata: ?*const std.StringHashMapUnmanaged([]const u8),
     ) !void {
         if (self.broken) |err| return err;
+        if (self.call_timeout_ns > 0 and self.transport.tls_io != null) return error.DeadlineUnsupported;
         if (self.call_timeout_ns > 0)
             self.transport.read_deadline_ns = compat.nanoTimestamp() + self.call_timeout_ns;
         defer self.transport.read_deadline_ns = null;
@@ -227,7 +229,9 @@ pub const GrpcClient = struct {
     }
 
     /// Unary RPC: returns the response message, owned by the caller. A status
-    /// other than OK is one of `StatusError`.
+    /// other than OK is one of `StatusError`. `error.GoAway` means that the
+    /// server has not processed the call, so it can be repeated on another
+    /// connection.
     pub fn call(self: *GrpcClient, method_path: []const u8, request: []const u8, compression_alg: compression.Compression.Algorithm) ![]u8 {
         // Observability seam (Task 1.5). gRPC IS HTTP/2, so we use the
         // otel HTTP helper directly with a synthesized URL. The seam is
