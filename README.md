@@ -32,7 +32,9 @@ grpc-zig is an **experimental v0.1.x library**. Read this before exposing a serv
   with `GrpcServer.initWithBind(..., "0.0.0.0", ...)` or `GRPC_ZIG_BIND_ADDR=0.0.0.0`.
 - **Resource limits (defaults):** inbound message 4 MiB (`max_recv_message_bytes`),
   inbound frame 16 KiB, concurrent connections 1024 (`GRPC_ZIG_MAX_CONNS`),
-  per-stream flow-credit timeout 30 s (`GRPC_ZIG_FLOW_CREDIT_TIMEOUT_MS`),
+  per-stream flow-credit timeout 30 s (`GRPC_ZIG_FLOW_CREDIT_TIMEOUT_MS`, 0 = off),
+  for a whole response the same plus one second per 64 KiB, so a client that
+  takes less than 64 KiB/s for longer than that is cut off,
   buffered request bytes per connection (`GRPC_ZIG_MAX_CONN_BUFFERED_BYTES`),
   connections per address half of the total (`GRPC_ZIG_MAX_CONNS_PER_ADDR`, 0 = off),
   time limits for handshake 30 s, idle 60 min, request 60 s and write 30 s

@@ -55,15 +55,11 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// handler is guaranteed to run out of send credit and park.
 const CHUNKS: usize = (4 * WINDOW) / CHUNK_BYTES;
 
-/// Wire size of one `/Big` message (5-byte gRPC prefix + payload); the whole
-/// amount is charged to `reserveSendCredit` per `writeStreamMessage`.
-const GRPC_FRAME_LEN: usize = 5 + CHUNK_BYTES;
-
 /// Greatest number of response bytes the client can observe before the
 /// server's NEXT `reserveSendCredit` call MUST park (see the flow-control
 /// reader test for the arithmetic). Reading this many guarantees stream A's
 /// handler is parked, not merely about to park, when we send its RST.
-const DELIVERABLE_BEFORE_PARK: usize = (WINDOW / GRPC_FRAME_LEN) * GRPC_FRAME_LEN;
+const DELIVERABLE_BEFORE_PARK: usize = WINDOW;
 
 /// HTTP/2 RST_STREAM error code CANCEL (§7).
 const HTTP2_CANCEL: u32 = 0x8;

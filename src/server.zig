@@ -711,8 +711,10 @@ pub const GrpcServer = struct {
                     // NOT emit a trailer (there is nothing to carry it and the
                     // write would only fail) — just record CANCELLED and move
                     // on to the next queued RPC. The connection is healthy.
-                    if (err == error.StreamReset) {
-                        std.log.info("stream {d} reset by peer mid-RPC; abandoning it", .{stream_id});
+                    // The same when we reset it, for want of credit, or when
+                    // the whole connection has ended.
+                    if (err == error.PeerGone or trans.isStreamReset(stream_id)) {
+                        std.log.info("stream {d} ended mid-RPC ({}); abandoning it", .{ stream_id, err });
                         observability.endServerSpan(__obs_span, 1); // gRPC CANCELLED
                         continue;
                     }
@@ -1234,8 +1236,7 @@ fn endsStream(frame: transport.Transport.RawFrame) bool {
 
 /// Reset a stream and forget it; the connection stays.
 fn closeStream(ctx: *ConnReader, state: *ReaderState, sid: u31, code: u32, client_may_send: bool) !void {
-    ctx.trans.writeRstStream(sid, code);
-    ctx.trans.markStreamReset(sid);
+    ctx.trans.resetStream(sid, code);
     dropStream(ctx, state, sid);
     if (!client_may_send) return;
     if (state.closed_by_us.count() >= MAX_CLOSED_BY_US) {
