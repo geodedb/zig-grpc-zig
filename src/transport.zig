@@ -1845,13 +1845,14 @@ pub const Transport = struct {
         defer self.allocator.free(body);
         try self.writeFrame(.SETTINGS, 0, 0, body);
 
-        // Send SETTINGS ACK for client's settings
-        try self.writeFrame(.SETTINGS, 0x1, 0, &.{});
-
         // Immediately credit our connection-level recv window from the
         // RFC default (65535) up to ADVERTISED_INITIAL_WINDOW_SIZE — see
-        // setupHttp2Client comment.
+        // setupHttp2Client comment. Before the ACK, because a client is
+        // connected once it has that.
         try self.bumpConnectionRecvWindow();
+
+        // Send SETTINGS ACK for client's settings
+        try self.writeFrame(.SETTINGS, 0x1, 0, &.{});
     }
 
     /// Emit a WINDOW_UPDATE on stream 0 to credit our connection-level

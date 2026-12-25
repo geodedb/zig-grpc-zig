@@ -129,3 +129,13 @@ test "a GOAWAY that comes while connecting is not lost" {
         try testing.expectError(error.GoAway, got);
     }
 }
+
+test "a client has the server's window once it is connected" {
+    var ts = try support.TestServer.start(try support.TestServer.create());
+    defer ts.deinit();
+    for (0..20) |_| {
+        var client = try GrpcClient.init(testing.allocator, testing.io, "127.0.0.1", ts.server.server.socket.address.getPort());
+        defer client.deinit();
+        try testing.expectEqual(transport.ADVERTISED_INITIAL_WINDOW_SIZE, client.transport.conn_send_window);
+    }
+}

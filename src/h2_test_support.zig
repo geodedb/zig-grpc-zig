@@ -371,8 +371,9 @@ pub const ScriptedServer = struct {
         try c.readExact(&preface);
         try testing.expectEqualStrings(transport.HTTP2_PREFACE, &preface);
         try c.frame(.SETTINGS, 0, 0, self.options.settings);
-        try c.frame(.SETTINGS, 1, 0, "");
         if (self.options.conn_window_increment > 0) try c.windowUpdate(0, self.options.conn_window_increment);
+        // Last, because the client is connected then and may leave.
+        try c.frame(.SETTINGS, 1, 0, "");
         try self.script(&c);
         // Leave the socket open until the client is done with it.
         c.awaitClose() catch {};
