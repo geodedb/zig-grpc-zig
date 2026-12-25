@@ -95,3 +95,18 @@ test "trailers after a message do not repeat the response headers" {
     gate.set(testing.io);
     try expectAnswer(&c, 1, 9);
 }
+
+test "a client without a header table is told that it stays empty" {
+    var ts = try startServer();
+    defer ts.deinit();
+    defer gate.set(testing.io);
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    // SETTINGS_HEADER_TABLE_SIZE = 0.
+    try c.frame(.SETTINGS, 0, 0, "\x00\x01\x00\x00\x00\x00");
+    try sendCall(&c, 1, "/Empty");
+    try expectAnswer(&c, 1, 0);
+    try testing.expectEqual(@as(?u8, 0x20), c.first_header_byte);
+    try sendCall(&c, 3, "/Empty");
+    try expectAnswer(&c, 3, 0);
+}

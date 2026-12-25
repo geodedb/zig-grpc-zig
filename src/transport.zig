@@ -71,6 +71,8 @@ pub const MAX_SKIPPED_FRAMES: usize = 256;
 
 /// HTTP/2 SETTINGS parameter ids (RFC 7540 §6.5.2).
 pub const SETTINGS_HEADER_TABLE_SIZE: u16 = 0x01;
+/// RFC 7540 §6.5.2.
+const DEFAULT_HEADER_TABLE_SIZE: u32 = 4096;
 pub const SETTINGS_ENABLE_PUSH: u16 = 0x02;
 pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x03;
 pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x04;
@@ -385,6 +387,9 @@ pub const Transport = struct {
     /// still to come. A connection has one handler, which answers one stream
     /// at a time. Guarded by `write_mutex`.
     answering_sid: u31 = 0,
+    /// The peer's header table is smaller than the default. The next header
+    /// block must begin with the size this side uses (RFC 7541 §4.2).
+    announce_table_size: std.atomic.Value(bool) = .init(false),
     /// Asked for the last stream id of a GOAWAY before it is sent. A server
     /// sets it: it must name the highest call that may have been processed,
     /// and start none after that. Without it `last_stream_id` is sent.
@@ -1464,6 +1469,10 @@ pub const Transport = struct {
                         self.wakeFlowWaiters();
                     }
                 },
+                // Our header blocks never refer to the table, so its size can
+                // be 0 for good, whatever the peer says later.
+                SETTINGS_HEADER_TABLE_SIZE => if (value < DEFAULT_HEADER_TABLE_SIZE)
+                    self.announce_table_size.store(true, .release),
                 else => {},
             }
         }
@@ -1556,9 +1565,11 @@ pub const Transport = struct {
     /// multi-frame sequences (e.g. HEADERS+DATA+TRAILERS in `writeMessage`)
     /// so the whole sequence is atomic on the wire.
     fn writeFrameLocked(self: *Transport, frame_type: http2.frame.FrameType, flags: u8, stream_id: u31, payload: []const u8) !void {
+        // HPACK "dynamic table size update" to 0.
+        const size_update: []const u8 = if (frame_type == .HEADERS and self.announce_table_size.swap(false, .acq_rel)) &.{0x20} else "";
         if (frame_type == .HEADERS)
             self.answering_sid = if (flags & http2.frame.FrameFlags.END_STREAM == 0) stream_id else 0;
-        const length: u24 = @intCast(payload.len);
+        const length: u24 = @intCast(size_update.len + payload.len);
         var header: [9]u8 = undefined;
         header[0] = @intCast((length >> 16) & 0xFF);
         header[1] = @intCast((length >> 8) & 0xFF);
@@ -1571,6 +1582,7 @@ pub const Transport = struct {
         header[8] = @intCast(@as(u32, stream_id) & 0xFF);
 
         try self.ioWriteLocked(&header);
+        if (size_update.len > 0) try self.ioWriteLocked(size_update);
         if (payload.len > 0) {
             try self.ioWriteLocked(payload);
         }
