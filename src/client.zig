@@ -111,11 +111,10 @@ pub const GrpcClient = struct {
             self.transport.read_deadline_ns = compat.nanoTimestamp() + self.call_timeout_ns;
         defer self.transport.read_deadline_ns = null;
 
-        // MERGE NOTE (086fc9e): this has to become `writeRequestWithOptions`
-        // with `.reader = .caller`. No other thread reads this connection, so
-        // here nobody takes in the WINDOW_UPDATE that a request larger than
-        // the server's window waits for.
-        self.transport.writeRequestOnStreamWithMetadata(x.sid, message, method_path, metadata) catch |err| switch (err) {
+        self.transport.writeRequestWithOptions(x.sid, message, method_path, .{
+            .metadata = metadata,
+            .reader = .caller,
+        }) catch |err| switch (err) {
             // These concern the call only.
             error.FlowControlTimeout,
             error.StreamReset,
