@@ -467,21 +467,24 @@ pub fn build(b: *std.Build) void {
 
     // Frame-level server tests: a raw HTTP/2 client against a real server on
     // a loopback port.
-    const server_request_tests = b.addTest(.{
-        .name = "server-request-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/server_request_test.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    server_request_tests.root_module.linkLibrary(zlib_lib);
-    server_request_tests.root_module.addImport("build_options", build_options_mod);
-    server_request_tests.root_module.addImport("crypto_backend", crypto_backend_mod);
-    test_step.dependOn(&b.addRunArtifact(server_request_tests).step);
-    check_step.dependOn(&server_request_tests.step);
-    b.step("server-request-test", "Run the frame-level server tests")
-        .dependOn(&b.addRunArtifact(server_request_tests).step);
+    const server_wire_step = b.step("server-wire-test", "Run the frame-level server tests");
+    for ([_][]const u8{ "server_request", "server_lifecycle" }) |name| {
+        const wire_tests = b.addTest(.{
+            .name = b.fmt("{s}-tests", .{name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/{s}_test.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        wire_tests.root_module.linkLibrary(zlib_lib);
+        wire_tests.root_module.addImport("build_options", build_options_mod);
+        wire_tests.root_module.addImport("crypto_backend", crypto_backend_mod);
+        const run_wire_tests = b.addRunArtifact(wire_tests);
+        test_step.dependOn(&run_wire_tests.step);
+        server_wire_step.dependOn(&run_wire_tests.step);
+        check_step.dependOn(&wire_tests.step);
+    }
 
     // Integration test server
     const integration_test_mod = b.createModule(.{

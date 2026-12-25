@@ -10,6 +10,7 @@ const http2 = struct {
     pub const frame = @import("http2/frame.zig");
 };
 const hpack = @import("hpack_decoder.zig");
+const connections = @import("connections.zig");
 
 pub const Transport = transport.Transport;
 pub const TlsIo = transport.TlsIo;
@@ -92,8 +93,8 @@ pub const Handler = struct {
 /// TEARDOWN is deterministic: the reader exits on EOF/error/GOAWAY and
 /// closes the queue (carrying any fatal error); the handler drains what is
 /// already queued, leaves the loop, shuts the socket down and JOINS the
-/// reader before `Transport.deinit()` closes the fd. No connection thread
-/// is ever left behind.
+/// reader before `Transport.deinit()` closes the fd. `GrpcServer.deinit` ends
+/// the open connections and joins their threads (`connections.zig`).
 pub const GrpcServer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -154,6 +155,12 @@ pub const GrpcServer = struct {
     /// `GRPC_ZIG_MAX_CONN_BUFFERED_BYTES` env var. A single request is
     /// bounded by `Transport.max_recv_message_bytes`.
     max_conn_buffered_bytes: usize = DEFAULT_MAX_CONN_BUFFERED_BYTES,
+    /// The connections being served; `deinit` waits for them.
+    connections: connections.Connections = .{},
+    /// Set by `stop`.
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// 1 while `start` runs. A futex: `deinit` waits for 0.
+    accepting: std.atomic.Value(u32) = .init(0),
 
     /// Default `max_conn_buffered_bytes`: four messages of the largest size.
     pub const DEFAULT_MAX_CONN_BUFFERED_BYTES: usize = 4 * @as(usize, transport.DEFAULT_MAX_RECV_MESSAGE_BYTES + 5);
@@ -340,17 +347,79 @@ pub const GrpcServer = struct {
         return self.conn_error_count.load(.monotonic);
     }
 
+    /// Stop accepting: `start` returns. Connections that are open stay open.
+    /// Safe to call from any thread, and more than once.
+    pub fn stop(self: *GrpcServer) void {
+        if (self.stopping.swap(true, .acq_rel)) return;
+        // Wakes the blocked `accept` on Linux.
+        _ = std.c.shutdown(self.server.socket.handle, 2);
+        if (@import("builtin").os.tag != .linux) {
+            // Elsewhere a connection wakes it.
+            if (self.server.socket.address.connect(self.io, .{ .mode = .stream })) |c| c.close(self.io) else |_| {}
+        }
+        // Wakes an accept loop that waits for a connection to end.
+        self.conn_sem.post(self.io);
+    }
+
+    /// Stop accepting, end the open connections and wait for their threads,
+    /// then release everything. A handler that is running is waited for, so
+    /// what handlers use must stay valid until this returns.
     pub fn deinit(self: *GrpcServer) void {
+        self.stop();
+        while (self.accepting.load(.acquire) != 0)
+            self.io.futexWaitUncancelable(u32, &self.accepting.raw, 1);
+        self.connections.closeAll(self.io);
         self.handlers.deinit(self.allocator);
         self.server.deinit(self.io);
         self.health_check.deinit();
     }
 
+    /// Pause after an accept error that repeats until a resource is free.
+    const ACCEPT_RETRY_PAUSE_MS = 50;
+    /// Accept errors without a name in a row that end `start`.
+    const MAX_UNEXPECTED_ACCEPT_ERRORS = 20;
+
+    /// What to do about an accept error: null ends `start` with the error,
+    /// otherwise retry after that many milliseconds.
+    fn acceptRetryPauseMs(err: net.Server.AcceptError, unexpected_in_a_row: u32) ?u32 {
+        return switch (err) {
+            // One incoming connection failed; the listener is fine.
+            error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall => 0,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            error.SystemResources,
+            error.NetworkDown,
+            error.WouldBlock,
+            => ACCEPT_RETRY_PAUSE_MS,
+            // Network errors of the new connection end up here on Linux, but
+            // so does a listener that somebody closed.
+            error.Unexpected => if (unexpected_in_a_row < MAX_UNEXPECTED_ACCEPT_ERRORS) ACCEPT_RETRY_PAUSE_MS else null,
+            error.SocketNotListening, error.Canceled => null,
+        };
+    }
+
+    /// Accept connections until `stop` is called (returns normally) or the
+    /// listener fails for good (returns the error).
     pub fn start(self: *GrpcServer) !void {
+        self.accepting.store(1, .release);
+        defer {
+            self.accepting.store(0, .release);
+            self.io.futexWake(u32, &self.accepting.raw, std.math.maxInt(u32));
+        }
         try self.health_check.setStatus("grpc.health.v1.Health", .SERVING);
 
-        while (true) {
-            const stream_ = try self.server.accept(self.io);
+        var errors_in_a_row: u32 = 0;
+        while (!self.stopping.load(.acquire)) {
+            const stream_ = self.server.accept(self.io) catch |err| {
+                if (self.stopping.load(.acquire)) return;
+                const pause_ms = acceptRetryPauseMs(err, errors_in_a_row) orelse return err;
+                if (errors_in_a_row % 100 == 0) std.log.warn("accept failed, retrying: {}", .{err});
+                errors_in_a_row += 1;
+                if (pause_ms > 0) try self.io.sleep(.fromMilliseconds(pause_ms), .awake);
+                continue;
+            };
+            errors_in_a_row = 0;
+            self.connections.reap(self.io);
             transport.setRpcSocketOptions(stream_.socket.handle);
             // CC-1 + MW-4 — bound concurrent connections. Acquire a
             // semaphore permit BEFORE spawning so a hostile or buggy
@@ -359,13 +428,16 @@ pub const GrpcServer = struct {
             // exits and posts a permit, applying back-pressure all the
             // way up to the kernel listen queue.
             self.conn_sem.waitUncancelable(self.io);
+            if (self.stopping.load(.acquire)) {
+                stream_.close(self.io);
+                return;
+            }
 
-            // Daemon per connection: handleConnection serves the connection
-            // for its entire lifetime (while-true readMessage loop). Not a
-            // thread-pool candidate — a bounded pool would starve under
-            // long-lived or streaming RPCs, and a blocked readMessage has no
-            // cooperative reschedule. Dedicated OS thread + detach is the
-            // correct primitive for this shape.
+            // One thread per connection: handleConnection serves the
+            // connection for its entire lifetime. Not a thread-pool
+            // candidate — a bounded pool would starve under long-lived or
+            // streaming RPCs, and a blocked read has no cooperative
+            // reschedule. `connections` joins the thread.
             //
             // CC-4 — size the per-connection pthread stack from
             // `self.conn_stack_size` (env: `GRPC_ZIG_CONN_STACK_SIZE`,
@@ -389,45 +461,51 @@ pub const GrpcServer = struct {
             // `GRPC_ZIG_CONN_STACK_SIZE` (floor `MIN_CONN_STACK_SIZE`,
             // 64 KiB). The memory optimization is preserved — just no
             // longer the unsafe default.
-            const thread = std.Thread.spawn(.{ .stack_size = self.conn_stack_size }, connectionThread, .{ self, stream_ }) catch |err| {
+            self.connections.spawn(self.io, stream_, self.conn_stack_size, self, connectionThread) catch |err| {
                 std.log.err("Failed to spawn connection thread: {}", .{err});
                 stream_.close(self.io);
                 // Spawn failed — return the permit we reserved.
                 self.conn_sem.post(self.io);
-                continue;
             };
-            thread.detach();
         }
     }
 
-    fn connectionThread(self: *GrpcServer, stream_: net.Stream) void {
+    fn connectionThread(self: *GrpcServer, connection: *connections.Connection) void {
         // Always release the admission permit on thread exit, no
         // matter how handleConnection returned.
         defer self.conn_sem.post(self.io);
-        self.handleConnection(stream_) catch |err| {
+        self.handleConnection(connection) catch |err| {
             _ = self.conn_error_count.fetchAdd(1, .monotonic);
             std.log.err("Connection handling failed: {}", .{err});
         };
     }
 
-    fn handleConnection(self: *GrpcServer, stream_: net.Stream) !void {
+    /// Close a socket that never got a `Transport`.
+    fn closeSocket(self: *GrpcServer, connection: *connections.Connection) void {
+        self.connections.disown(self.io, connection);
+        connection.stream.close(self.io);
+    }
+
+    fn handleConnection(self: *GrpcServer, connection: *connections.Connection) !void {
+        const stream_ = connection.stream;
         var trans = if (self.on_tls_accept) |accept_fn| blk: {
             const tls_io = accept_fn(stream_) catch |err| {
                 // TLS accept failed — close the stream before returning
-                stream_.close(self.io);
+                self.closeSocket(connection);
                 return err;
             };
             break :blk transport.Transport.initServerTls(self.allocator, self.io, stream_, tls_io) catch |err| {
                 // initServerTls already cleans up tls_io via errdefer —
                 // only close the underlying stream here to avoid double-free.
-                stream_.close(self.io);
+                self.closeSocket(connection);
                 return err;
             };
         } else transport.Transport.initServer(self.allocator, self.io, stream_) catch |err| {
-            stream_.close(self.io);
+            self.closeSocket(connection);
             return err;
         };
         defer trans.deinit();
+        defer self.connections.disown(self.io, connection);
 
         // Propagate the server-level flow-control credit timeout to the
         // per-connection transport. Closes GAP-FU-002.

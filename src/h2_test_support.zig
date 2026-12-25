@@ -17,29 +17,33 @@ pub const read_timeout_ms: i32 = 20_000;
 
 pub const TEST_SECRET = "test-only-key";
 
-/// A running server on a loopback port. The server lives on the heap and is
-/// not freed: its accept loop has no stop.
+/// A running server on a loopback port.
 pub const TestServer = struct {
     server: *server_mod.GrpcServer,
+    thread: std.Thread,
 
+    /// Append handlers and change limits before `start`.
     pub fn create() !*server_mod.GrpcServer {
-        const s = try std.heap.page_allocator.create(server_mod.GrpcServer);
-        errdefer std.heap.page_allocator.destroy(s);
-        s.* = try server_mod.GrpcServer.initWithBind(std.heap.smp_allocator, testing.io, "127.0.0.1", 0, TEST_SECRET);
+        const s = try testing.allocator.create(server_mod.GrpcServer);
+        errdefer testing.allocator.destroy(s);
+        s.* = try server_mod.GrpcServer.initWithBind(testing.allocator, testing.io, "127.0.0.1", 0, TEST_SECRET);
         return s;
     }
 
     pub fn start(s: *server_mod.GrpcServer) !TestServer {
-        const t = try std.Thread.spawn(.{}, run, .{s});
-        t.detach();
-        return .{ .server = s };
+        return .{ .server = s, .thread = try std.Thread.spawn(.{}, run, .{s}) };
     }
 
     fn run(s: *server_mod.GrpcServer) void {
-        s.start() catch {};
+        s.start() catch |err| std.log.err("server ended: {}", .{err});
     }
 
-    pub fn deinit(_: *TestServer) void {}
+    pub fn deinit(self: *TestServer) void {
+        self.server.stop();
+        self.thread.join();
+        self.server.deinit();
+        testing.allocator.destroy(self.server);
+    }
 };
 
 pub fn writeAll(io: std.Io, stream: net.Stream, data: []const u8) !void {
