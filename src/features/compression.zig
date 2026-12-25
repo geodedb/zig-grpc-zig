@@ -83,13 +83,8 @@ pub const Compression = struct {
                     const decompressed_buf = try self.allocator.alloc(u8, decompressed_size);
                     errdefer self.allocator.free(decompressed_buf);
 
-                    var dest_len: c.uLongf = @intCast(decompressed_size);
-                    const result = c.uncompress(
-                        decompressed_buf.ptr,
-                        &dest_len,
-                        data.ptr,
-                        @intCast(data.len),
-                    );
+                    var dest_len: usize = decompressed_size;
+                    const result = inflateInto(decompressed_buf, &dest_len, data);
 
                     if (result == c.Z_OK) {
                         // Success! Resize to actual size. The caller frees the
@@ -107,5 +102,27 @@ pub const Compression = struct {
                 }
             },
         }
+    }
+
+    /// Unpack all of `data` into `out`; sets `out_len` to the size on Z_OK.
+    /// Z_BUF_ERROR: `out` is too small. Takes the gzip format (RFC 1952) and
+    /// the zlib format (RFC 1950), whichever the data starts with.
+    fn inflateInto(out: []u8, out_len: *usize, data: []const u8) c_int {
+        const either_format = 15 + 32;
+        var z = std.mem.zeroes(c.z_stream);
+        if (data.len > std.math.maxInt(c.uInt) or out.len > std.math.maxInt(c.uInt)) return c.Z_DATA_ERROR;
+        z.next_in = @constCast(data.ptr);
+        z.avail_in = @intCast(data.len);
+        z.next_out = out.ptr;
+        z.avail_out = @intCast(out.len);
+        const started = c.inflateInit2_(&z, either_format, c.ZLIB_VERSION, @sizeOf(c.z_stream));
+        if (started != c.Z_OK) return started;
+        defer _ = c.inflateEnd(&z);
+        const result = c.inflate(&z, c.Z_FINISH);
+        out_len.* = z.total_out;
+        if (result == c.Z_STREAM_END) return if (z.avail_in == 0) c.Z_OK else c.Z_DATA_ERROR;
+        // Out of input with room left: the data is cut off.
+        if (result == c.Z_BUF_ERROR or result == c.Z_OK) return if (z.avail_out == 0) c.Z_BUF_ERROR else c.Z_DATA_ERROR;
+        return result;
     }
 };
