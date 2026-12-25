@@ -148,6 +148,15 @@ pub const GrpcServer = struct {
     /// running a non-capturing allocator (`c_allocator`, arena, etc.) can
     /// reclaim memory by lowering this via the env var. Closes GAP-0018.
     conn_stack_size: usize = DEFAULT_CONN_STACK_SIZE,
+    /// Request bytes one connection may hold in memory at a time: requests
+    /// still being received, queued, and being served. A request that would
+    /// go past it is answered with RESOURCE_EXHAUSTED. Sized from the
+    /// `GRPC_ZIG_MAX_CONN_BUFFERED_BYTES` env var. A single request is
+    /// bounded by `Transport.max_recv_message_bytes`.
+    max_conn_buffered_bytes: usize = DEFAULT_MAX_CONN_BUFFERED_BYTES,
+
+    /// Default `max_conn_buffered_bytes`: four messages of the largest size.
+    pub const DEFAULT_MAX_CONN_BUFFERED_BYTES: usize = 4 * @as(usize, transport.DEFAULT_MAX_RECV_MESSAGE_BYTES + 5);
 
     /// Default cap on concurrent accepted connections when
     /// `GRPC_ZIG_MAX_CONNS` is unset.
@@ -290,6 +299,14 @@ pub const GrpcServer = struct {
         return n;
     }
 
+    /// Read a positive integer from the environment. Missing, malformed and
+    /// zero values give `default`.
+    fn positiveFromEnv(name: [*:0]const u8, default: usize) usize {
+        const raw = std.c.getenv(name) orelse return default;
+        const n = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return default;
+        return if (n == 0) default else n;
+    }
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io, port: u16, secret_key: []const u8) !GrpcServer {
         return initWithBind(allocator, io, bindAddressFromEnv(), port, secret_key);
     }
@@ -314,6 +331,7 @@ pub const GrpcServer = struct {
             .conn_sem = .{ .permits = max_conns },
             .flow_credit_timeout_ns = flowCreditTimeoutNsFromEnv(),
             .conn_stack_size = connStackSizeFromEnv(),
+            .max_conn_buffered_bytes = positiveFromEnv("GRPC_ZIG_MAX_CONN_BUFFERED_BYTES", DEFAULT_MAX_CONN_BUFFERED_BYTES),
         };
     }
 
@@ -461,11 +479,8 @@ pub const GrpcServer = struct {
         }
 
         while (queue.pop()) |request| {
-            const message = request.payload;
-            defer self.allocator.free(message);
-            defer if (request.counts_active) {
-                _ = reader_ctx.active_streams.fetchSub(1, .release);
-            };
+            const message = request.message();
+            defer reader_ctx.release(request.buffer);
 
             const compression_alg = compression.Compression.Algorithm.none;
             const decompressed = try self.compression.decompress(message, compression_alg);
@@ -619,6 +634,8 @@ pub const MAX_PENDING_REQUESTS: usize = 64;
 
 /// gRPC status 8 — RESOURCE_EXHAUSTED.
 const GRPC_STATUS_RESOURCE_EXHAUSTED: u8 = 8;
+/// gRPC status 12 — UNIMPLEMENTED.
+const GRPC_STATUS_UNIMPLEMENTED: u8 = 12;
 
 /// One fully-assembled inbound request, handed from a connection's reader
 /// thread to its handler thread.
@@ -633,12 +650,15 @@ const PendingRequest = struct {
     method_len: usize = 0,
     auth_buf: [1024]u8 = .{0} ** 1024,
     auth_len: usize = 0,
-    /// Owned gRPC message bytes (gRPC 5-byte prefix already stripped).
-    /// Freed by whoever takes the request off the queue.
-    payload: []u8,
-    /// This entry releases one slot of the connection's active-stream count
-    /// (§5.1.2) once the handler is done with it.
-    counts_active: bool = false,
+    /// The stream's body: exactly one gRPC message with its 5-byte prefix.
+    /// Whoever takes the request off the queue gives it back with
+    /// `ConnReader.release`.
+    buffer: []u8,
+
+    /// The gRPC message without its prefix.
+    fn message(self: *const PendingRequest) []const u8 {
+        return self.buffer[5..];
+    }
 
     fn method(self: *const PendingRequest) []const u8 {
         return self.method_buf[0..self.method_len];
@@ -667,12 +687,12 @@ const RequestQueue = struct {
     /// Free anything still queued. Call only after the reader thread has
     /// been joined.
     fn deinit(self: *RequestQueue) void {
-        for (self.items.items) |item| self.allocator.free(item.payload);
+        for (self.items.items) |item| self.allocator.free(item.buffer);
         self.items.deinit(self.allocator);
     }
 
     /// Producer side. Returns false when the queue is closed or already at
-    /// `MAX_PENDING_REQUESTS`; the caller still owns `request.payload` then.
+    /// `MAX_PENDING_REQUESTS`; the caller still owns `request.buffer` then.
     /// Never blocks.
     fn push(self: *RequestQueue, request: PendingRequest) bool {
         self.mutex.lockUncancelable(self.io);
@@ -685,7 +705,7 @@ const RequestQueue = struct {
     }
 
     /// Consumer side. Blocks until a request is available; returns null once
-    /// the queue is closed AND drained. The caller owns `payload`.
+    /// the queue is closed AND drained. The caller owns `buffer`.
     fn pop(self: *RequestQueue) ?PendingRequest {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -729,6 +749,18 @@ const ConnReader = struct {
     /// bounded by SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2). Incremented by
     /// the reader, decremented by whoever drops or answers the stream.
     active_streams: std.atomic.Value(u32) = .init(0),
+    /// Request bytes held for this connection, bounded by
+    /// `GrpcServer.max_conn_buffered_bytes`. Added to by the reader, given
+    /// back by whoever drops the bytes.
+    buffered: std.atomic.Value(usize) = .init(0),
+
+    /// A stream is finished: free its body and give back its bytes and its
+    /// active-stream slot. Called from either thread.
+    fn release(self: *ConnReader, buffer: []u8) void {
+        _ = self.buffered.fetchSub(buffer.len, .release);
+        self.server.allocator.free(buffer);
+        _ = self.active_streams.fetchSub(1, .release);
+    }
 };
 
 /// Reader-thread entry point. Runs `readFrames` and translates its exit
@@ -782,74 +814,14 @@ fn connectionReader(ctx: *ConnReader) void {
     ctx.queue.close(fatal);
 }
 
-/// The connection's inbound frame loop. This is the ONLY caller of
-/// `Transport.readFrame` for a server connection, and it keeps running
-/// while handlers write — that is the whole point of SONNY-1560.
-///
-/// Frame handling mirrors `Transport.readMessageCore(null)` (the server /
-/// legacy path) one-for-one; the only difference is that a completed gRPC
-/// message is pushed onto the dispatch queue instead of being returned.
-///
-/// HAZARD — the reader can be stalled by a peer that stops reading TCP
-/// (SONNY-1568, minor): several things this loop does take
-/// `Transport.write_mutex` — the SETTINGS ACK, the PING ACK, the
-/// receive-window refills inside `Transport.maybeRefillRecvWindow`, the
-/// queue-overflow refusal's `Transport.endStreamWithStatus` (the
-/// `RESOURCE_EXHAUSTED` trailer, below), and every `Transport.writeRstStream`
-/// call this loop makes (over-cap DATA, oversize gRPC message). If a
-/// handler is at that moment inside `ioWriteLocked` on a socket whose send
-/// buffer the peer has stopped draining, that handler holds `write_mutex`
-/// until the kernel accepts the bytes, and the reader blocks on the mutex
-/// and stops reading. The SONNY-1560 fix itself survives this — the
-/// WINDOW_UPDATE path (`Transport.processWindowUpdate`) needs only
-/// `flow_mutex`, never `write_mutex`, so credit keeps flowing and a stuck
-/// writer still makes progress the instant the peer credits it. But the
-/// bound on the OTHER wedge — a peer that refuses to read at all — is NOT
-/// `flow_credit_timeout_ns`: that timeout only fires for a writer PARKED in
-/// `reserveSendCredit` waiting on the futex. A handler stuck inside
-/// `ioWriteLocked` (kernel send buffer full, `write()` blocked) isn't
-/// parked on credit at all — it's parked on the socket — so no credit
-/// timeout ever fires for it, and the wedge (both threads, plus the
-/// connection's `conn_sem` admission permit, held) lasts until TCP itself
-/// gives up: retransmit timeout or `SO_KEEPALIVE` (already set by
-/// `setRpcSocketOptions`) eventually kills the connection, which on Linux
-/// defaults to minutes, not seconds. Mitigations, neither taken here
-/// because both are bigger than this change:
-///   * a bounded write deadline on the socket. The cheap version is
-///     `SO_SNDTIMEO` set right beside the existing `TCP_NODELAY` /
-///     `SO_KEEPALIVE` calls in `setRpcSocketOptions` — one more
-///     `setsockopt`, no new plumbing. It's deferred anyway because it
-///     changes blocking semantics for EVERY write on the socket, not just
-///     the reader's control-frame writes: a handler's legitimate large
-///     response, mid-flight through a slow-but-healthy peer's receive
-///     window, could now fail with a spurious timeout it never would have
-///     hit before. That trade-off needs its own review and test coverage,
-///     not a rider on this fix pass. The alternative, a deadline threaded
-///     explicitly through `ioWriteLocked` (scoped only to the reader's
-///     control writes), avoids that blast radius but is real plumbing
-///     through every `Transport` write path;
-///   * a dedicated writer thread with an outbound frame queue, so control
-///     frames never contend with response bytes for the socket at all.
-///
-/// INVARIANT — cross-stream DATA accumulation: `grpc_buf` is a SINGLE
-/// assembly buffer for the whole connection and the completed message is
-/// attributed to `pending`, i.e. to the most recent HEADERS seen, not to
-/// `frame.stream_id`. Interleaving DATA from two streams would therefore
-/// splice their payloads together. That is safe against this repo's peers
-/// and is inherited verbatim from `Transport.readMessageCore`: `ClientMux`
-/// (and `Transport.writeRequestOnStream`) emit a request's HEADERS and its
-/// DATA under one acquisition of `write_mutex`, so a request's frames
-/// cannot be split by another stream's frames on the wire. `loopback-test`
-/// scenario 6 covers the concurrent case (8 in-flight ClientMux streams ×
-/// 16 messages). A general-purpose peer that fragments a large request
-/// across streams would need per-stream assembly buffers keyed by
-/// `frame.stream_id`; the `pending` snapshot is the seam for that.
 /// Per-stream reader state for a stream the client has opened and not yet
 /// half-closed (RFC 7540 §5.1 "open"). A stream leaves the map when the
 /// client sends END_STREAM, resets it, or we answer it with a stream error.
 const OpenStream = struct {
     /// Request metadata, snapshotted from the stream's HEADERS.
     req: PendingRequest,
+    /// The body received so far. Only this stream's DATA goes in here.
+    body: std.ArrayList(u8) = .empty,
     /// `content-length` request header, if present (§8.1.2.6).
     content_length: ?u64 = null,
     /// DATA payload bytes received so far (padding excluded).
@@ -858,8 +830,9 @@ const OpenStream = struct {
     /// are assembled into gRPC messages.
     is_grpc: bool = false,
     is_head: bool = false,
-    /// A gRPC message from this stream has been queued for dispatch.
-    dispatched: bool = false,
+    /// The call was refused and the client has its status. What it still
+    /// sends on the stream is counted for flow control and dropped.
+    answered: bool = false,
 };
 
 /// Reader-side connection/stream error. `code` is the HTTP/2 error code.
@@ -989,26 +962,27 @@ fn priorityDependency(p: [5]u8) u31 {
 /// socket write deadline or a dedicated writer thread would remove the
 /// wedge; both are larger changes.
 ///
-/// INVARIANT — cross-stream DATA accumulation: `grpc_buf` is a SINGLE
-/// assembly buffer for the whole connection, inherited from
-/// `Transport.readMessageCore`. Interleaving gRPC DATA from two streams
-/// would splice their payloads. This repo's clients (`ClientMux`,
-/// `Transport.writeRequestOnStream`) write a request's HEADERS and DATA
-/// under one `write_mutex` acquisition, so that cannot happen with them;
-/// `loopback-test` scenario 6 covers the concurrent case.
+/// REQUEST ASSEMBLY: every stream has its own body buffer (`OpenStream.body`)
+/// next to the path and token of its HEADERS, so DATA frames of different
+/// streams may interleave freely. Handlers take exactly one request message,
+/// so a request is dispatched when the client ends the stream; a call that
+/// carries a second message is refused with UNIMPLEMENTED. Bodies are bounded
+/// per stream (`Transport.max_recv_message_bytes`) and per connection
+/// (`GrpcServer.max_conn_buffered_bytes`).
 fn readFrames(ctx: *ConnReader) !void {
     const self = ctx.server;
     const trans = ctx.trans;
     const allocator = self.allocator;
 
-    var grpc_buf: std.ArrayList(u8) = .empty;
-    defer grpc_buf.deinit(allocator);
-
     var decoder = hpack.Decoder.init(allocator);
     defer decoder.deinit();
 
     var open = std.AutoHashMap(u31, OpenStream).init(allocator);
-    defer open.deinit();
+    defer {
+        var it = open.valueIterator();
+        while (it.next()) |st| st.body.deinit(allocator);
+        open.deinit();
+    }
 
     // 415 answers whose body is waiting for send-window credit: stream id ->
     // bytes of `UNSUPPORTED_MEDIA_TYPE_BODY` already sent. Flushed by the
@@ -1026,7 +1000,7 @@ fn readFrames(ctx: *ConnReader) !void {
     while (!ctx.shutdown.load(.acquire)) {
         const frame = try trans.readFrame();
         defer allocator.free(frame.payload);
-        const fault = try handleFrame(ctx, frame, &grpc_buf, &decoder, &state, &max_opened_sid);
+        const fault = try handleFrame(ctx, frame, &decoder, &state, &max_opened_sid);
         if (fault) |f| {
             if (f.connection) {
                 std.log.warn("HTTP/2 connection error 0x{x} on frame type {d} stream {d}", .{ f.code, frame.frame_type, frame.stream_id });
@@ -1036,9 +1010,7 @@ fn readFrames(ctx: *ConnReader) !void {
             // Stream error: reset the stream, forget it, keep the connection.
             trans.writeRstStream(frame.stream_id, f.code);
             trans.markStreamReset(frame.stream_id);
-            if (open.fetchRemove(frame.stream_id)) |kv| {
-                if (!kv.value.dispatched) _ = ctx.active_streams.fetchSub(1, .release);
-            }
+            dropStream(ctx, &state, frame.stream_id);
         }
     }
 }
@@ -1047,6 +1019,52 @@ const ReaderState = struct {
     open: *std.AutoHashMap(u31, OpenStream),
     pending_bodies: *std.AutoHashMap(u31, usize),
 };
+
+/// Forget an open stream and give back what it held.
+fn dropStream(ctx: *ConnReader, state: *ReaderState, sid: u31) void {
+    const kv = state.open.fetchRemove(sid) orelse return;
+    var st = kv.value;
+    discardBody(ctx, &st);
+    _ = ctx.active_streams.fetchSub(1, .release);
+}
+
+fn discardBody(ctx: *ConnReader, st: *OpenStream) void {
+    _ = ctx.buffered.fetchSub(st.body.items.len, .release);
+    st.body.clearAndFree(ctx.server.allocator);
+}
+
+/// Answer an open call with a non-OK status before its request is complete.
+/// The stream stays in the map until the client ends it.
+fn refuse(ctx: *ConnReader, st: *OpenStream, code: u8, message: []const u8) void {
+    discardBody(ctx, st);
+    st.answered = true;
+    ctx.trans.endStreamWithStatus(st.req.stream_id, code, message) catch {};
+}
+
+/// Add DATA to its stream's body. The call is refused when it brings a second
+/// message or when the connection holds too many bytes already.
+fn receiveBody(ctx: *ConnReader, st: *OpenStream, data: []const u8) !void {
+    const trans = ctx.trans;
+    const sid = st.req.stream_id;
+    if (ctx.buffered.load(.acquire) + data.len > ctx.server.max_conn_buffered_bytes) {
+        std.log.warn("connection holds too many request bytes; refusing stream {d}", .{sid});
+        return refuse(ctx, st, GRPC_STATUS_RESOURCE_EXHAUSTED, "too many request bytes in flight");
+    }
+    try st.body.appendSlice(ctx.server.allocator, data);
+    _ = ctx.buffered.fetchAdd(data.len, .acq_rel);
+    if (st.body.items.len < 5) return;
+
+    const prefix = transport.decodeGrpcPrefix(st.body.items) catch
+        return transport.TransportError.Http2Error;
+    // NEW-1 (#43): the declared length bounds the buffer, so check it before
+    // taking any more of the message.
+    transport.Transport.checkRecvMessageSize(prefix.msg_len, trans.max_recv_message_bytes) catch |err| {
+        trans.writeRstStream(sid, transport.HTTP2_ERROR_FLOW_CONTROL_ERROR);
+        return err;
+    };
+    if (st.body.items.len > 5 + @as(usize, prefix.msg_len))
+        refuse(ctx, st, GRPC_STATUS_UNIMPLEMENTED, "a call takes one request message");
+}
 
 fn connFault(code: u32) ?H2Fault {
     return .{ .code = code, .connection = true };
@@ -1062,7 +1080,6 @@ fn streamFault(code: u32) ?H2Fault {
 fn handleFrame(
     ctx: *ConnReader,
     frame: transport.Transport.RawFrame,
-    grpc_buf: *std.ArrayList(u8),
     decoder: *hpack.Decoder,
     state: *ReaderState,
     max_opened_sid: *u31,
@@ -1090,34 +1107,7 @@ fn handleFrame(
             const data = stripped.body;
             st.data_len += data.len;
 
-            if (st.is_grpc and data.len > 0) {
-                try grpc_buf.appendSlice(allocator, data);
-                // NEW-1 (#43): bound the assembly buffer BEFORE parsing.
-                transport.Transport.checkRecvBufferSize(grpc_buf.items.len, trans.max_recv_message_bytes) catch |err| {
-                    trans.writeRstStream(sid, transport.HTTP2_ERROR_FLOW_CONTROL_ERROR);
-                    return err;
-                };
-                if (grpc_buf.items.len >= 5) {
-                    const prefix = transport.decodeGrpcPrefix(grpc_buf.items) catch
-                        return transport.TransportError.Http2Error;
-                    const msg_len = prefix.msg_len;
-                    transport.Transport.checkRecvMessageSize(msg_len, trans.max_recv_message_bytes) catch |err| {
-                        trans.writeRstStream(sid, transport.HTTP2_ERROR_FLOW_CONTROL_ERROR);
-                        return err;
-                    };
-                    const need: usize = 5 + @as(usize, msg_len);
-                    if (grpc_buf.items.len >= need) {
-                        const message = try allocator.alloc(u8, msg_len);
-                        @memcpy(message, grpc_buf.items[5..need]);
-                        grpc_buf.clearRetainingCapacity();
-                        var request = st.req;
-                        request.payload = message;
-                        request.counts_active = !st.dispatched;
-                        st.dispatched = true;
-                        enqueue(ctx, request);
-                    }
-                }
-            }
+            if (st.is_grpc and !st.answered and data.len > 0) try receiveBody(ctx, st, data);
             if (frame.flags & FF.END_STREAM != 0) return finishStream(ctx, state, sid);
             return null;
         },
@@ -1174,7 +1164,7 @@ fn handleFrame(
                 return streamFault(transport.HTTP2_ERROR_REFUSED_STREAM);
 
             var st: OpenStream = .{
-                .req = .{ .stream_id = sid, .payload = &.{} },
+                .req = .{ .stream_id = sid, .buffer = &.{} },
                 .content_length = info.content_length,
                 .is_grpc = info.is_grpc,
                 .is_head = info.is_head,
@@ -1185,8 +1175,6 @@ fn handleFrame(
             @memcpy(st.req.auth_buf[0..st.req.auth_len], info.authorization[0..st.req.auth_len]);
             try open.put(sid, st);
             _ = ctx.active_streams.fetchAdd(1, .acq_rel);
-            // A fresh gRPC request starts a fresh message.
-            if (info.is_grpc) grpc_buf.clearRetainingCapacity();
             if (end_stream) return finishStream(ctx, state, sid);
             return null;
         },
@@ -1252,9 +1240,7 @@ fn handleFrame(
             // Flag the stream so a handler parked on its send credit unwinds
             // with `error.StreamReset` and a still-queued RPC is skipped.
             trans.markStreamReset(sid);
-            if (open.fetchRemove(sid)) |kv| {
-                if (!kv.value.dispatched) _ = ctx.active_streams.fetchSub(1, .release);
-            }
+            dropStream(ctx, state, sid);
             if (state.pending_bodies.remove(sid)) _ = ctx.active_streams.fetchSub(1, .release);
             return null;
         },
@@ -1278,14 +1264,27 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
     if (st.content_length) |cl| {
         if (cl != st.data_len) return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
     }
-    const done = state.open.fetchRemove(sid).?.value;
-    if (done.dispatched) return null;
+    var done = state.open.fetchRemove(sid).?.value;
+    if (done.is_grpc and !done.answered and isOneMessage(done.body.items)) {
+        errdefer {
+            discardBody(ctx, &done);
+            _ = ctx.active_streams.fetchSub(1, .release);
+        }
+        done.req.buffer = try done.body.toOwnedSlice(ctx.server.allocator);
+        enqueue(ctx, done.req);
+        return null;
+    }
+    const had_bytes = done.body.items.len > 0;
+    discardBody(ctx, &done);
 
     // The request ended without a complete gRPC message. Every request
     // gets a response (§8.1), so answer it here; none of these writes waits
     // for flow-control credit, so the reader stays responsive.
-    if (done.is_grpc) {
-        ctx.trans.endStreamWithStatus(sid, 13, "request ended without a message") catch {};
+    if (done.answered) {
+        // It has its answer already.
+    } else if (done.is_grpc) {
+        const why = if (had_bytes) "request ended inside a message" else "request ended without a message";
+        ctx.trans.endStreamWithStatus(sid, 13, why) catch {};
     } else if (done.is_head) {
         ctx.trans.writeUnsupportedMediaTypeHeaders(sid, true) catch {};
     } else {
@@ -1296,6 +1295,12 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
     }
     _ = ctx.active_streams.fetchSub(1, .release);
     return null;
+}
+
+/// The body is one complete gRPC message and nothing else.
+fn isOneMessage(body: []const u8) bool {
+    const prefix = transport.decodeGrpcPrefix(body) catch return false;
+    return body.len == 5 + @as(usize, prefix.msg_len);
 }
 
 /// Send as much of each pending 415 body as the send windows allow.
@@ -1344,6 +1349,5 @@ fn enqueue(ctx: *ConnReader, request: PendingRequest) void {
         GRPC_STATUS_RESOURCE_EXHAUSTED,
         "server request queue full",
     ) catch {};
-    ctx.server.allocator.free(request.payload);
-    if (request.counts_active) _ = ctx.active_streams.fetchSub(1, .release);
+    ctx.release(request.buffer);
 }

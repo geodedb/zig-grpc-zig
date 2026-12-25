@@ -465,6 +465,24 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&flow_control_tests.step);
     check_step.dependOn(&admission_tests.step);
 
+    // Frame-level server tests: a raw HTTP/2 client against a real server on
+    // a loopback port.
+    const server_request_tests = b.addTest(.{
+        .name = "server-request-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/server_request_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    server_request_tests.root_module.linkLibrary(zlib_lib);
+    server_request_tests.root_module.addImport("build_options", build_options_mod);
+    server_request_tests.root_module.addImport("crypto_backend", crypto_backend_mod);
+    test_step.dependOn(&b.addRunArtifact(server_request_tests).step);
+    check_step.dependOn(&server_request_tests.step);
+    b.step("server-request-test", "Run the frame-level server tests")
+        .dependOn(&b.addRunArtifact(server_request_tests).step);
+
     // Integration test server
     const integration_test_mod = b.createModule(.{
         .root_source_file = b.path("integration_test/proto.zig"),
