@@ -4,6 +4,34 @@
 
 const std = @import("std");
 const net = std.Io.net;
+const compat = @import("compat.zig");
+
+/// How long a connection may take, in milliseconds. 0 turns a limit off.
+pub const Deadlines = struct {
+    /// From accept to the end of the TLS and HTTP/2 handshakes.
+    handshake_ms: u64 = 30_000,
+    /// Without a call and without any frame from the client.
+    idle_ms: u64 = 60 * 60_000,
+    /// Without HEADERS or DATA while the only calls are incomplete requests.
+    request_ms: u64 = 60_000,
+    /// One write to the socket (at most `Transport.WRITE_CHUNK_BYTES`).
+    write_ms: u64 = 30_000,
+
+    /// How often to look: a quarter of the shortest limit, at most once a
+    /// second when the limits are long.
+    pub fn intervalMs(self: Deadlines) u64 {
+        var shortest: u64 = 4000;
+        for ([_]u64{ self.handshake_ms, self.idle_ms, self.request_ms, self.write_ms }) |ms| {
+            if (ms > 0) shortest = @min(shortest, ms);
+        }
+        return @max(shortest / 4, 10);
+    }
+};
+
+/// Monotonic milliseconds; never 0.
+pub fn nowMs() i64 {
+    return @intCast(@max(1, @divTrunc(compat.nanoTimestamp(), std.time.ns_per_ms)));
+}
 
 /// One accepted connection. Owned by `Connections` until its thread was
 /// joined.
@@ -18,7 +46,99 @@ pub const Connection = struct {
     /// The thread is about to return and can be joined.
     done: std.atomic.Value(bool) = .init(false),
     node: std.DoublyLinkedList.Node = .{},
+
+    /// `Connections.enforce` closed it.
+    expired: std.atomic.Value(bool) = .init(false),
+    accepted_ms: i64,
+    /// The handshakes are finished.
+    ready: std.atomic.Value(bool) = .init(false),
+    /// Last frame from the client, or last call that ended.
+    active_ms: std.atomic.Value(i64),
+    /// Last HEADERS or DATA from the client, or last call that ended.
+    progress_ms: std.atomic.Value(i64),
+    /// When the write to the socket that is running now began; 0: none.
+    write_since_ms: std.atomic.Value(i64) = .init(0),
+    /// Streams opened by the client that we have not finished answering;
+    /// bounded by SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2). Incremented by
+    /// the reader, decremented by whoever drops or answers the stream.
+    active_streams: std.atomic.Value(u32) = .init(0),
+    /// Those of them that wait for the client: the request is incomplete, or
+    /// the reader's answer needs send credit.
+    waiting_streams: std.atomic.Value(u32) = .init(0),
+
+    fn init(stream: net.Stream) Connection {
+        const now = nowMs();
+        return .{
+            .stream = stream,
+            .accepted_ms = now,
+            .active_ms = .init(now),
+            .progress_ms = .init(now),
+        };
+    }
+
+    pub fn handshakeDone(self: *Connection) void {
+        self.touch();
+        self.ready.store(true, .release);
+    }
+
+    /// The reader has handled a frame.
+    pub fn frameHandled(self: *Connection, carries_request: bool, waiting: u32) void {
+        const now = nowMs();
+        self.active_ms.store(now, .monotonic);
+        if (carries_request) self.progress_ms.store(now, .monotonic);
+        self.waiting_streams.store(waiting, .release);
+    }
+
+    /// A stream is finished.
+    pub fn streamEnded(self: *Connection) void {
+        self.touch();
+        _ = self.active_streams.fetchSub(1, .release);
+    }
+
+    fn touch(self: *Connection) void {
+        const now = nowMs();
+        self.active_ms.store(now, .monotonic);
+        self.progress_ms.store(now, .monotonic);
+    }
+
+    /// The limit this connection has exceeded, for the log.
+    fn exceeded(self: *const Connection, limits: Deadlines, now: i64) ?[]const u8 {
+        if (!self.ready.load(.acquire))
+            return if (past(self.accepted_ms, limits.handshake_ms, now)) "handshake" else null;
+        if (past(self.write_since_ms.load(.acquire), limits.write_ms, now)) return "write";
+        const active = self.active_streams.load(.acquire);
+        if (active == 0)
+            return if (past(self.active_ms.load(.monotonic), limits.idle_ms, now)) "idle" else null;
+        // Only when nothing else is going on: other calls of the connection
+        // must not suffer.
+        if (active <= self.waiting_streams.load(.acquire) and
+            past(self.progress_ms.load(.monotonic), limits.request_ms, now)) return "request";
+        return null;
+    }
+
+    fn past(since_ms: i64, limit_ms: u64, now: i64) bool {
+        return limit_ms > 0 and since_ms > 0 and now - since_ms > @min(limit_ms, std.math.maxInt(i64));
+    }
 };
+
+/// Whether two peers count as one for the per-address limit: the same IPv4
+/// address (also when mapped into IPv6), or the same IPv6 /64, which is what
+/// one client usually gets.
+fn samePeer(a: net.IpAddress, b: net.IpAddress) bool {
+    return std.mem.eql(u8, &peerKey(a), &peerKey(b));
+}
+
+fn peerKey(address: net.IpAddress) [9]u8 {
+    const v4_mapped = [_]u8{0} ** 10 ++ [_]u8{0xff} ** 2;
+    switch (address) {
+        .ip4 => |ip| return .{4} ++ ip.bytes ++ [_]u8{0} ** 4,
+        .ip6 => |ip| {
+            if (std.mem.startsWith(u8, &ip.bytes, &v4_mapped))
+                return .{4} ++ ip.bytes[12..16].* ++ [_]u8{0} ** 4;
+            return .{6} ++ ip.bytes[0..8].*;
+        },
+    }
+}
 
 pub const Connections = struct {
     mutex: std.Io.Mutex = .init,
@@ -48,7 +168,7 @@ pub const Connections = struct {
         };
         const connection = try allocator.create(Connection);
         errdefer allocator.destroy(connection);
-        connection.* = .{ .stream = stream };
+        connection.* = .init(stream);
 
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -78,6 +198,35 @@ pub const Connections = struct {
         }
     }
 
+    /// Open connections from the same peer as `address`.
+    pub fn countFrom(self: *Connections, io: std.Io, address: net.IpAddress) usize {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var n: usize = 0;
+        var it = self.list.first;
+        while (it) |node| : (it = node.next) {
+            const connection: *Connection = @fieldParentPtr("node", node);
+            if (connection.open and samePeer(connection.stream.socket.address, address)) n += 1;
+        }
+        return n;
+    }
+
+    /// Shut down the connections that exceed a limit; their threads then end.
+    pub fn enforce(self: *Connections, io: std.Io, limits: Deadlines) void {
+        const now = nowMs();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var it = self.list.first;
+        while (it) |node| : (it = node.next) {
+            const connection: *Connection = @fieldParentPtr("node", node);
+            if (!connection.open or connection.expired.load(.monotonic)) continue;
+            const limit = connection.exceeded(limits, now) orelse continue;
+            connection.expired.store(true, .release);
+            std.log.warn("closing connection: {s} time limit exceeded", .{limit});
+            _ = std.c.shutdown(connection.stream.socket.handle, 2);
+        }
+    }
+
     /// End every connection and wait for all threads. Nothing may be added
     /// any more. A handler that is running is waited for.
     pub fn closeAll(self: *Connections, io: std.Io) void {
@@ -99,3 +248,18 @@ pub const Connections = struct {
         }
     }
 };
+
+test "samePeer" {
+    const parse = net.IpAddress.parse;
+    try std.testing.expect(samePeer(try parse("192.0.2.1", 1), try parse("192.0.2.1", 2)));
+    try std.testing.expect(!samePeer(try parse("192.0.2.1", 1), try parse("192.0.2.2", 1)));
+    try std.testing.expect(samePeer(try parse("192.0.2.1", 1), try parse("::ffff:192.0.2.1", 1)));
+    try std.testing.expect(samePeer(try parse("2001:db8::1", 1), try parse("2001:db8::ffff:1", 1)));
+    try std.testing.expect(!samePeer(try parse("2001:db8::1", 1), try parse("2001:db8:0:1::1", 1)));
+}
+
+test "intervalMs" {
+    try std.testing.expectEqual(1000, (Deadlines{}).intervalMs());
+    try std.testing.expectEqual(50, (Deadlines{ .request_ms = 200 }).intervalMs());
+    try std.testing.expectEqual(1000, (Deadlines{ .handshake_ms = 0, .idle_ms = 0, .request_ms = 0, .write_ms = 0 }).intervalMs());
+}

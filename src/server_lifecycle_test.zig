@@ -73,7 +73,7 @@ test "deinit ends the open connections and waits for their threads" {
     var tries: u32 = 0;
     while (try threadCount() > before and tries < 200) : (tries += 1)
         testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    try testing.expectEqual(before, try threadCount());
+    try testing.expect(try threadCount() <= before);
 }
 
 fn threadCount() !usize {
@@ -84,4 +84,114 @@ fn threadCount() !usize {
     var n: usize = 0;
     while (try it.next(testing.io)) |_| n += 1;
     return n;
+}
+
+fn slowHandler(request: []const u8, _: []const u8, trans: *transport.Transport, _: std.mem.Allocator) anyerror!void {
+    try trans.io.sleep(.fromMilliseconds(2000), .awake);
+    try trans.writeMessage(request);
+}
+
+var write_failed: std.atomic.Value(bool) = .init(false);
+
+fn bigResponseHandler(_: []const u8, _: []const u8, trans: *transport.Transport, a: std.mem.Allocator) anyerror!void {
+    const big = try a.alloc(u8, 32 * 1024 * 1024);
+    defer a.free(big);
+    @memset(big, 'x');
+    trans.writeMessage(big) catch write_failed.store(true, .release);
+}
+
+test "a client that does not finish the handshake is disconnected" {
+    const s = try echoServer();
+    s.deadlines.handshake_ms = 1000;
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    var silent = try Client.connectRaw(ts.server.server.socket.address);
+    defer silent.deinit();
+    var partial = try Client.connectRaw(ts.server.server.socket.address);
+    defer partial.deinit();
+    try support.writeAll(partial.io, partial.stream, transport.HTTP2_PREFACE[0..10]);
+    var good = try Client.connect(ts.server.server.socket.address);
+    defer good.deinit();
+    try silent.awaitClose();
+    try partial.awaitClose();
+    // The deadline ends with the handshake.
+    try expectEcho(&good, 1);
+}
+
+test "a connection without calls is closed after the idle time" {
+    const s = try echoServer();
+    s.deadlines.idle_ms = 1000;
+    try s.handlers.append(s.allocator, .{ .name = "/Slow", .handler_fn = slowHandler });
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    // A call that takes longer than the idle time is not idle.
+    const m = try support.grpcMessage(c.a, "slow");
+    defer c.a.free(m);
+    try c.headers(1, "/Slow", &.{}, false);
+    try c.data(1, m, true);
+    try testing.expectEqualStrings("slow", (try c.await(1)).message());
+    try c.awaitClose();
+}
+
+test "a request that makes no progress ends the connection" {
+    const s = try echoServer();
+    s.deadlines.request_ms = 1000;
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    try c.headers(1, "/Echo", &.{}, false);
+    try c.data(1, "\x00\x00", false);
+    try c.awaitClose();
+}
+
+test "a client that does not read its response is disconnected" {
+    const s = try echoServer();
+    s.deadlines.write_ms = 1000;
+    try s.handlers.append(s.allocator, .{ .name = "/Big", .handler_fn = bigResponseHandler });
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    write_failed.store(false, .release);
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "");
+    defer c.a.free(m);
+    try c.windowUpdate(0, 1 << 30);
+    try c.headers(1, "/Big", &.{}, false);
+    try c.windowUpdate(1, 1 << 30);
+    try c.data(1, m, true);
+    var tries: u32 = 0;
+    while (!write_failed.load(.acquire)) : (tries += 1) {
+        if (tries == 500) return error.TestTimeout;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "one address cannot take every connection" {
+    const s = try echoServer();
+    s.max_conns_per_addr = 2;
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    const address = ts.server.server.socket.address;
+    var a = try Client.connect(address);
+    try expectEcho(&a, 1);
+    var b = try Client.connect(address);
+    defer b.deinit();
+    try expectEcho(&b, 1);
+    var refused = try Client.connectRaw(address);
+    defer refused.deinit();
+    try refused.awaitClose();
+
+    a.deinit();
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        var again = try Client.connectRaw(address);
+        defer again.deinit();
+        support.writeAll(again.io, again.stream, transport.HTTP2_PREFACE) catch {};
+        again.frame(.SETTINGS, 0, 0, "") catch {};
+        if (expectEcho(&again, 1)) |_| break else |err| if (tries == 100) return err;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
 }

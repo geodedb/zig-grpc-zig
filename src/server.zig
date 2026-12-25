@@ -155,6 +155,15 @@ pub const GrpcServer = struct {
     /// `GRPC_ZIG_MAX_CONN_BUFFERED_BYTES` env var. A single request is
     /// bounded by `Transport.max_recv_message_bytes`.
     max_conn_buffered_bytes: usize = DEFAULT_MAX_CONN_BUFFERED_BYTES,
+    /// Time limits of a connection; a connection that exceeds one is closed.
+    /// Sized from `GRPC_ZIG_HANDSHAKE_TIMEOUT_MS`, `GRPC_ZIG_IDLE_TIMEOUT_MS`,
+    /// `GRPC_ZIG_REQUEST_TIMEOUT_MS` and `GRPC_ZIG_WRITE_TIMEOUT_MS`.
+    deadlines: connections.Deadlines = .{},
+    /// Connections one client address (for IPv6: one /64) may have open; more
+    /// are closed right after accept. 0 turns the limit off. Sized from
+    /// `GRPC_ZIG_MAX_CONNS_PER_ADDR`. The default is half of all connections,
+    /// so that clients behind one proxy or NAT are not locked out.
+    max_conns_per_addr: usize = DEFAULT_MAX_CONNS / 2,
     /// The connections being served; `deinit` waits for them.
     connections: connections.Connections = .{},
     /// Set by `stop`.
@@ -314,6 +323,22 @@ pub const GrpcServer = struct {
         return if (n == 0) default else n;
     }
 
+    /// Like `positiveFromEnv`, but 0 is a value: it turns the limit off.
+    fn limitFromEnv(name: [*:0]const u8, default: usize) usize {
+        const raw = std.c.getenv(name) orelse return default;
+        return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch default;
+    }
+
+    fn deadlinesFromEnv() connections.Deadlines {
+        const default: connections.Deadlines = .{};
+        return .{
+            .handshake_ms = limitFromEnv("GRPC_ZIG_HANDSHAKE_TIMEOUT_MS", default.handshake_ms),
+            .idle_ms = limitFromEnv("GRPC_ZIG_IDLE_TIMEOUT_MS", default.idle_ms),
+            .request_ms = limitFromEnv("GRPC_ZIG_REQUEST_TIMEOUT_MS", default.request_ms),
+            .write_ms = limitFromEnv("GRPC_ZIG_WRITE_TIMEOUT_MS", default.write_ms),
+        };
+    }
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io, port: u16, secret_key: []const u8) !GrpcServer {
         return initWithBind(allocator, io, bindAddressFromEnv(), port, secret_key);
     }
@@ -338,6 +363,10 @@ pub const GrpcServer = struct {
             .conn_sem = .{ .permits = max_conns },
             .flow_credit_timeout_ns = flowCreditTimeoutNsFromEnv(),
             .conn_stack_size = connStackSizeFromEnv(),
+            .deadlines = deadlinesFromEnv(),
+            // Few connections in total need no split: a refusal would only
+            // replace the wait for a free place.
+            .max_conns_per_addr = limitFromEnv("GRPC_ZIG_MAX_CONNS_PER_ADDR", @max(16, max_conns / 2)),
             .max_conn_buffered_bytes = positiveFromEnv("GRPC_ZIG_MAX_CONN_BUFFERED_BYTES", DEFAULT_MAX_CONN_BUFFERED_BYTES),
         };
     }
@@ -408,6 +437,15 @@ pub const GrpcServer = struct {
         }
         try self.health_check.setStatus("grpc.health.v1.Health", .SERVING);
 
+        var watching: std.atomic.Value(u32) = .init(1);
+        const watchdog = try std.Thread.spawn(.{}, watchConnections, .{ self, &watching });
+        defer {
+            watching.store(0, .release);
+            self.io.futexWake(u32, &watching.raw, 1);
+            watchdog.join();
+        }
+
+        var refused: usize = 0;
         var errors_in_a_row: u32 = 0;
         while (!self.stopping.load(.acquire)) {
             const stream_ = self.server.accept(self.io) catch |err| {
@@ -420,6 +458,14 @@ pub const GrpcServer = struct {
             };
             errors_in_a_row = 0;
             self.connections.reap(self.io);
+            if (self.max_conns_per_addr > 0 and
+                self.connections.countFrom(self.io, stream_.socket.address) >= self.max_conns_per_addr)
+            {
+                if (refused % 100 == 0) std.log.warn("refusing connection: {d} open from the same address", .{self.max_conns_per_addr});
+                refused +%= 1;
+                stream_.close(self.io);
+                continue;
+            }
             transport.setRpcSocketOptions(stream_.socket.handle);
             // CC-1 + MW-4 — bound concurrent connections. Acquire a
             // semaphore permit BEFORE spawning so a hostile or buggy
@@ -470,12 +516,27 @@ pub const GrpcServer = struct {
         }
     }
 
+    /// Enforces `deadlines` while `start` runs.
+    fn watchConnections(self: *GrpcServer, watching: *std.atomic.Value(u32)) void {
+        const interval: std.Io.Clock.Duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(@intCast(self.deadlines.intervalMs())),
+        };
+        while (watching.load(.acquire) != 0) {
+            self.io.futexWaitTimeout(u32, &watching.raw, 1, .{ .duration = interval }) catch return;
+            self.connections.enforce(self.io, self.deadlines);
+            self.connections.reap(self.io);
+        }
+    }
+
     fn connectionThread(self: *GrpcServer, connection: *connections.Connection) void {
         // Always release the admission permit on thread exit, no
         // matter how handleConnection returned.
         defer self.conn_sem.post(self.io);
         self.handleConnection(connection) catch |err| {
             _ = self.conn_error_count.fetchAdd(1, .monotonic);
+            // Logged when it was closed.
+            if (connection.expired.load(.acquire)) return;
             std.log.err("Connection handling failed: {}", .{err});
         };
     }
@@ -506,6 +567,8 @@ pub const GrpcServer = struct {
         };
         defer trans.deinit();
         defer self.connections.disown(self.io, connection);
+        trans.write_since_ms = &connection.write_since_ms;
+        connection.handshakeDone();
 
         // Propagate the server-level flow-control credit timeout to the
         // per-connection transport. Closes GAP-FU-002.
@@ -522,7 +585,7 @@ pub const GrpcServer = struct {
         var queue = RequestQueue{ .allocator = self.allocator, .io = self.io };
         defer queue.deinit();
 
-        var reader_ctx = ConnReader{ .server = self, .trans = &trans, .queue = &queue };
+        var reader_ctx = ConnReader{ .server = self, .trans = &trans, .queue = &queue, .connection = connection };
         // Same stack sizing rationale as the connection thread (GAP-0018):
         // the reader is the thread that allocates frame payloads, so it is
         // the one that runs a capturing allocator's DWARF self-unwinder.
@@ -792,10 +855,7 @@ const ConnReader = struct {
     /// Set by the handler thread to ask the reader to stop. The reader also
     /// stops on EOF/error, which is the usual path.
     shutdown: std.atomic.Value(bool) = .init(false),
-    /// Streams opened by the client that we have not finished answering;
-    /// bounded by SETTINGS_MAX_CONCURRENT_STREAMS (§5.1.2). Incremented by
-    /// the reader, decremented by whoever drops or answers the stream.
-    active_streams: std.atomic.Value(u32) = .init(0),
+    connection: *connections.Connection,
     /// Request bytes held for this connection, bounded by
     /// `GrpcServer.max_conn_buffered_bytes`. Added to by the reader, given
     /// back by whoever drops the bytes.
@@ -806,7 +866,7 @@ const ConnReader = struct {
     fn release(self: *ConnReader, buffer: []u8) void {
         _ = self.buffered.fetchSub(buffer.len, .release);
         self.server.allocator.free(buffer);
-        _ = self.active_streams.fetchSub(1, .release);
+        self.connection.streamEnded();
     }
 };
 
@@ -1017,16 +1077,12 @@ fn priorityDependency(p: [5]u8) u31 {
 /// that end without a gRPC message are still answered (415 for non-gRPC
 /// requests, INTERNAL for an empty gRPC call) instead of hanging.
 ///
-/// HAZARD — the reader can be stalled by a peer that stops reading TCP
-/// (SONNY-1568, minor): the control-frame writes this loop makes (SETTINGS
-/// and PING ACKs, receive-window refills, RST_STREAM/GOAWAY, the
-/// queue-overflow trailer) take `Transport.write_mutex`. If a handler is
-/// at that moment inside `ioWriteLocked` on a socket whose send buffer the
-/// peer has stopped draining, the reader blocks on the mutex until TCP
-/// gives up (retransmit timeout or `SO_KEEPALIVE`). WINDOW_UPDATE
-/// processing needs only `flow_mutex`, so credit keeps flowing. A bounded
-/// socket write deadline or a dedicated writer thread would remove the
-/// wedge; both are larger changes.
+/// The reader can be stalled by a peer that stops reading TCP (SONNY-1568):
+/// the control-frame writes this loop makes (SETTINGS and PING ACKs,
+/// receive-window refills, RST_STREAM/GOAWAY, refusals) take
+/// `Transport.write_mutex`, which a handler may hold inside a blocked write.
+/// `Deadlines.write_ms` ends such a connection. WINDOW_UPDATE processing needs
+/// only `flow_mutex`, so credit keeps flowing meanwhile.
 ///
 /// REQUEST ASSEMBLY: every stream has its own body buffer (`OpenStream.body`)
 /// next to the path and token of its HEADERS, so DATA frames of different
@@ -1082,6 +1138,9 @@ fn readFrames(ctx: *ConnReader) !void {
                 (open.contains(frame.stream_id) or frame.stream_id > highest_before);
             try closeStream(ctx, &state, frame.stream_id, f.code, client_may_send);
         }
+        const carries_request = frame.frame_type == @intFromEnum(http2.frame.FrameType.DATA) or
+            frame.frame_type == @intFromEnum(http2.frame.FrameType.HEADERS);
+        ctx.connection.frameHandled(carries_request, open.count() + pending_bodies.count());
     }
 }
 
@@ -1120,11 +1179,11 @@ fn closeStream(ctx: *ConnReader, state: *ReaderState, sid: u31, code: u32, clien
 
 /// Forget an open stream and give back what it held.
 fn dropStream(ctx: *ConnReader, state: *ReaderState, sid: u31) void {
-    if (state.pending_bodies.remove(sid)) _ = ctx.active_streams.fetchSub(1, .release);
+    if (state.pending_bodies.remove(sid)) ctx.connection.streamEnded();
     const kv = state.open.fetchRemove(sid) orelse return;
     var st = kv.value;
     discardBody(ctx, &st);
-    _ = ctx.active_streams.fetchSub(1, .release);
+    ctx.connection.streamEnded();
 }
 
 fn discardBody(ctx: *ConnReader, st: *OpenStream) void {
@@ -1314,7 +1373,7 @@ fn handleFrame(
             const info = validateRequestHeaders(fields.items) catch
                 return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // §5.1.2: enforce the SETTINGS_MAX_CONCURRENT_STREAMS we advertise.
-            if (ctx.active_streams.load(.acquire) >= transport.ADVERTISED_MAX_CONCURRENT_STREAMS)
+            if (ctx.connection.active_streams.load(.acquire) >= transport.ADVERTISED_MAX_CONCURRENT_STREAMS)
                 return streamFault(transport.HTTP2_ERROR_REFUSED_STREAM);
 
             if (refuseAtHeaders(self, info)) |refusal| {
@@ -1333,7 +1392,7 @@ fn handleFrame(
             st.req.method_len = @min(info.path.len, st.req.method_buf.len);
             @memcpy(st.req.method_buf[0..st.req.method_len], info.path[0..st.req.method_len]);
             try open.put(sid, st);
-            _ = ctx.active_streams.fetchAdd(1, .acq_rel);
+            _ = ctx.connection.active_streams.fetchAdd(1, .acq_rel);
             if (end_stream) return finishStream(ctx, state, sid);
             return null;
         },
@@ -1428,7 +1487,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
     if (done.is_grpc and isOneMessage(done.body.items)) {
         errdefer {
             discardBody(ctx, &done);
-            _ = ctx.active_streams.fetchSub(1, .release);
+            ctx.connection.streamEnded();
         }
         done.req.buffer = try done.body.toOwnedSlice(ctx.server.allocator);
         enqueue(ctx, done.req);
@@ -1451,7 +1510,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
         flushPendingBodies(ctx, state);
         return null;
     }
-    _ = ctx.active_streams.fetchSub(1, .release);
+    ctx.connection.streamEnded();
     return null;
 }
 
@@ -1490,7 +1549,7 @@ fn flushPendingBodies(ctx: *ConnReader, state: *ReaderState) void {
     }
     for (finished[0..n_finished]) |sid| {
         _ = state.pending_bodies.remove(sid);
-        _ = ctx.active_streams.fetchSub(1, .release);
+        ctx.connection.streamEnded();
     }
 }
 

@@ -74,26 +74,20 @@ fn pushFrame(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ftype: u8, f
 /// readMessage touches initialized. Reads go through the fake; writes
 /// (e.g. GOAWAY on error paths) are captured in fake.write_buf.
 fn fakeTransport(fake: *FakeStream) transport.Transport {
-    var t: transport.Transport = undefined;
-    t.allocator = testing.allocator;
-    t.io = std.testing.io;
-    t.tls_io = .{
-        .ctx = fake,
-        .read_fn = FakeStream.read,
-        .write_fn = FakeStream.write,
-        .close_fn = FakeStream.close,
+    return .{
+        .stream = undefined,
+        .io = std.testing.io,
+        .tls_io = .{
+            .ctx = fake,
+            .read_fn = FakeStream.read,
+            .write_fn = FakeStream.write,
+            .close_fn = FakeStream.close,
+        },
+        .allocator = testing.allocator,
+        .authority = "",
+        .conn_recv_window = transport.ADVERTISED_INITIAL_WINDOW_SIZE,
+        .last_stream_id = 0,
     };
-    t.write_mutex = .init;
-    t.max_frame_size = transport.DEFAULT_MAX_FRAME_SIZE;
-    t.max_recv_message_bytes = transport.DEFAULT_MAX_RECV_MESSAGE_BYTES;
-    t.conn_recv_window = transport.ADVERTISED_INITIAL_WINDOW_SIZE;
-    t.stream_recv_windows = &[_]i32{};
-    t.last_stream_id = 0;
-    t.last_method_len = 0;
-    t.last_authorization_len = 0;
-    t.hpack_dyn_count = 0;
-    t.hpack_dyn_head = 0;
-    return t;
 }
 
 test "I5 integration: HEADERS(no END_HEADERS)+CONTINUATION(END_HEADERS)+DATA reassembles, no leak" {

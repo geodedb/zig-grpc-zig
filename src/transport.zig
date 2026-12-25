@@ -1,4 +1,5 @@
 const std = @import("std");
+const connections = @import("connections.zig");
 const net = std.Io.net;
 const http2 = struct {
     pub const frame = @import("http2/frame.zig");
@@ -492,6 +493,13 @@ pub const Transport = struct {
     /// `flow_credit_timeout_ns` -- up to 30 s of a held admission-control
     /// permit and an unjoinable connection thread.
     peer_gone: bool = false,
+    /// When set: holds the monotonic milliseconds at which the socket write
+    /// that is running now began, or 0. The server watches it.
+    write_since_ms: ?*std.atomic.Value(i64) = null,
+
+    /// Most bytes given to the socket at once, so that `write_since_ms` tells
+    /// a slow peer from one that has stopped reading.
+    pub const WRITE_CHUNK_BYTES = 64 * 1024;
 
     /// Allocate the per-stream flow-control arrays on the heap. Used by
     /// every init path so the embedded slices are non-empty and indexable.
@@ -594,8 +602,10 @@ pub const Transport = struct {
     /// Caller MUST hold `write_mutex`.
     fn ioWriteLocked(self: *Transport, data: []const u8) !void {
         var rest = data;
+        defer if (self.write_since_ms) |since| since.store(0, .release);
         while (rest.len > 0) {
-            const n = try self.ioWriteSome(rest);
+            if (self.write_since_ms) |since| since.store(connections.nowMs(), .release);
+            const n = try self.ioWriteSome(rest[0..@min(rest.len, WRITE_CHUNK_BYTES)]);
             if (n == 0) return TransportError.ConnectionClosed;
             rest = rest[n..];
         }
