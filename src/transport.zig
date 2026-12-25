@@ -1,4 +1,5 @@
 const std = @import("std");
+const client_flow = @import("client_flow.zig");
 const connections = @import("connections.zig");
 const SendLimit = @import("send_limit.zig").SendLimit;
 const compat = @import("compat.zig");
@@ -807,18 +808,19 @@ pub const Transport = struct {
     /// WINDOW_UPDATE is OPTIONAL: grpc-go (and any peer that keeps the
     /// RFC 7540 default 65535-octet connection window) never sends one,
     /// and waiting for it hung every call against a Go server (interop
-    /// go×zig). So once SETTINGS + ACK are in, we only keep reading while
-    /// more bytes arrive within `initial_frames_grace_ms`; otherwise we
-    /// stop and let the application's read loop handle anything later.
+    /// go×zig). So once SETTINGS + ACK are in, we only take what has already
+    /// arrived. Whoever reads during a request takes in the rest. A frame
+    /// that does not belong here is kept for `readFrame`.
     fn consumeInitialServerFrames(self: *Transport) !void {
         var got_ack = false;
         var got_settings = false;
         var got_window_update = false;
         var max_frames: u8 = 16;
         while (max_frames > 0 and !(got_ack and got_settings and got_window_update)) : (max_frames -= 1) {
-            if (got_ack and got_settings and !self.peerBytesPending(initial_frames_grace_ms)) break;
+            if (got_ack and got_settings and !self.peerBytesPending(0)) break;
             const frame = try self.readFrame();
-            defer self.allocator.free(frame.payload);
+            var keep = false;
+            defer if (!keep) self.allocator.free(frame.payload);
             switch (frame.frame_type) {
                 @intFromEnum(http2.frame.FrameType.SETTINGS) => {
                     const is_ack = (frame.flags & 0x1) != 0;
@@ -826,14 +828,14 @@ pub const Transport = struct {
                         got_ack = true;
                     } else {
                         got_settings = true;
-                        self.applyPeerSettings(frame.payload);
+                        try client_flow.settings(self, frame.payload);
                         // ACK the server's SETTINGS.
                         try self.writeFrame(.SETTINGS, 0x1, 0, &.{});
                     }
                 },
                 @intFromEnum(http2.frame.FrameType.WINDOW_UPDATE) => {
                     got_window_update = true;
-                    self.processWindowUpdate(frame.stream_id, frame.payload);
+                    _ = try client_flow.windowUpdate(self, frame);
                 },
                 @intFromEnum(http2.frame.FrameType.PING) => {
                     const is_ack = (frame.flags & 0x1) != 0;
@@ -847,15 +849,13 @@ pub const Transport = struct {
                 else => {
                     // Unexpected frame this early; let the application
                     // handle it on the next read.
+                    try self.keepForReader(frame);
+                    keep = true;
                     break;
                 },
             }
         }
     }
-
-    /// How long the client handshake waits for an optional trailing
-    /// connection WINDOW_UPDATE once SETTINGS + ACK have been exchanged.
-    const initial_frames_grace_ms: i32 = 200;
 
     /// True when the peer has bytes ready to read within `timeout_ms`.
     /// TLS transports buffer internally, so they conservatively report

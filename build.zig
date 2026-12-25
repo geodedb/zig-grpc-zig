@@ -486,7 +486,7 @@ pub fn build(b: *std.Build) void {
     // Frame-level server tests: a raw HTTP/2 client against a real server on
     // a loopback port.
     const server_wire_step = b.step("server-wire-test", "Run the frame-level server tests");
-    for ([_][]const u8{ "server_request", "server_lifecycle", "server_goaway", "client_response", "client_stream_window", "server_response", "client_mux_send", "client_send_limit", "client_peer_fault", "client_goaway" }) |name| {
+    for ([_][]const u8{ "server_request", "server_lifecycle", "server_goaway", "client_response", "client_stream_window", "server_response", "client_mux_send", "client_send_limit", "client_peer_fault", "client_goaway", "client_wait" }) |name| {
         const wire_tests = b.addTest(.{
             .name = b.fmt("{s}-tests", .{name}),
             .root_module = b.createModule(.{
