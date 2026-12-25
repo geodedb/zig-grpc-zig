@@ -139,6 +139,26 @@ pub const Client = struct {
         return c;
     }
 
+    /// A client whose first call has succeeded. Where the server has a short
+    /// time limit, that can take more than one connection on a loaded machine.
+    pub fn connectAndCall(address: net.IpAddress, firstCall: *const fn (*Client) anyerror!void) !Client {
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            var c = try connectRaw(address);
+            if (c.handshakeAndCall(firstCall)) |_| return c else |err| {
+                c.deinit();
+                // Nobody took the connection.
+                if (err == error.TestTimeout or tries == 20) return err;
+            }
+        }
+    }
+
+    fn handshakeAndCall(self: *Client, firstCall: *const fn (*Client) anyerror!void) !void {
+        try writeAll(self.io, self.stream, transport.HTTP2_PREFACE);
+        try self.frame(.SETTINGS, 0, 0, "");
+        try firstCall(self);
+    }
+
     pub fn deinit(self: *Client) void {
         self.stream.close(self.io);
         self.decoder.deinit();

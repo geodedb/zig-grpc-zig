@@ -142,6 +142,8 @@ pub const GrpcServer = struct {
     /// embedders can alert on error spikes without an otel build
     /// (closes quality R3 / #58).
     conn_error_count: std.atomic.Value(u64) = .init(0),
+    /// Count of `accept` calls that failed and were repeated.
+    accept_error_count: std.atomic.Value(u64) = .init(0),
     /// Stack size (bytes) for each spawned connection thread (CC-4).
     /// Sized from the `GRPC_ZIG_CONN_STACK_SIZE` env var, falling back to
     /// `DEFAULT_CONN_STACK_SIZE`. The default is deliberately larger than
@@ -163,18 +165,24 @@ pub const GrpcServer = struct {
     /// bounded by `Transport.max_recv_message_bytes`.
     max_conn_buffered_bytes: usize = DEFAULT_MAX_CONN_BUFFERED_BYTES,
     /// Time limits of a connection; a connection that exceeds one is closed.
-    /// Sized from `GRPC_ZIG_HANDSHAKE_TIMEOUT_MS`, `GRPC_ZIG_IDLE_TIMEOUT_MS`,
-    /// `GRPC_ZIG_REQUEST_TIMEOUT_MS` and `GRPC_ZIG_WRITE_TIMEOUT_MS`.
+    /// Sized from `GRPC_ZIG_HANDSHAKE_TIMEOUT_MS`,
+    /// `GRPC_ZIG_FIRST_CALL_TIMEOUT_MS`, `GRPC_ZIG_RECEIVE_TIMEOUT_MS`,
+    /// `GRPC_ZIG_IDLE_TIMEOUT_MS`, `GRPC_ZIG_REQUEST_TIMEOUT_MS` and
+    /// `GRPC_ZIG_WRITE_TIMEOUT_MS`.
     deadlines: connections.Deadlines = .{},
     /// Connections one client address (for IPv6: one /64) may have open; more
     /// are closed right after accept. 0 turns the limit off. Sized from
-    /// `GRPC_ZIG_MAX_CONNS_PER_ADDR`. The default is half of all connections,
-    /// so that clients behind one proxy or NAT are not locked out.
+    /// `GRPC_ZIG_MAX_CONNS_PER_ADDR`. The default is half of all connections.
+    /// Clients behind one proxy or NAT share the limit: when most of them come
+    /// that way, raise it to nearly `GRPC_ZIG_MAX_CONNS` and let the proxy
+    /// limit its clients.
     max_conns_per_addr: usize = DEFAULT_MAX_CONNS / 2,
     /// The connections being served; `deinit` waits for them.
     connections: connections.Connections = .{},
     /// Limits the messages about single calls, over all connections.
     call_log: LogLimit = .{},
+    /// Connections closed to make room. Used by `start` only.
+    evictions: u32 = 0,
     /// Set by `stop`.
     stopping: std.atomic.Value(bool) = .init(false),
     /// 1 while `start` runs. A futex: `deinit` waits for 0.
@@ -342,6 +350,8 @@ pub const GrpcServer = struct {
         const default: connections.Deadlines = .{};
         return .{
             .handshake_ms = limitFromEnv("GRPC_ZIG_HANDSHAKE_TIMEOUT_MS", default.handshake_ms),
+            .first_call_ms = limitFromEnv("GRPC_ZIG_FIRST_CALL_TIMEOUT_MS", default.first_call_ms),
+            .receive_ms = limitFromEnv("GRPC_ZIG_RECEIVE_TIMEOUT_MS", default.receive_ms),
             .idle_ms = limitFromEnv("GRPC_ZIG_IDLE_TIMEOUT_MS", default.idle_ms),
             .request_ms = limitFromEnv("GRPC_ZIG_REQUEST_TIMEOUT_MS", default.request_ms),
             .write_ms = limitFromEnv("GRPC_ZIG_WRITE_TIMEOUT_MS", default.write_ms),
@@ -376,11 +386,14 @@ pub const GrpcServer = struct {
             .flow_credit_timeout_ns = flowCreditTimeoutNsFromEnv(),
             .conn_stack_size = connStackSizeFromEnv(),
             .deadlines = deadlinesFromEnv(),
-            // Few connections in total need no split: a refusal would only
-            // replace the wait for a free place.
-            .max_conns_per_addr = limitFromEnv("GRPC_ZIG_MAX_CONNS_PER_ADDR", @max(16, max_conns / 2)),
+            .max_conns_per_addr = limitFromEnv("GRPC_ZIG_MAX_CONNS_PER_ADDR", defaultPerAddress(max_conns)),
             .max_conn_buffered_bytes = positiveFromEnv("GRPC_ZIG_MAX_CONN_BUFFERED_BYTES", DEFAULT_MAX_CONN_BUFFERED_BYTES),
         };
+    }
+
+    /// Half of all connections, so that no address can take every place.
+    fn defaultPerAddress(max_conns: usize) usize {
+        return @max(1, max_conns / 2);
     }
 
     /// Nobody has said whether calls without a token are intended.
@@ -403,8 +416,6 @@ pub const GrpcServer = struct {
             // Elsewhere a connection wakes it.
             if (self.server.socket.address.connect(self.io, .{ .mode = .stream })) |c| c.close(self.io) else |_| {}
         }
-        // Wakes an accept loop that waits for a connection to end.
-        self.conn_sem.post(self.io);
     }
 
     /// Stop accepting, end the open connections and wait for their threads,
@@ -490,6 +501,7 @@ pub const GrpcServer = struct {
                 if (self.stopping.load(.acquire)) return;
                 if (errors.total % 100 == 0) std.log.warn("accept failed: {}", .{err});
                 const pause_ms = errors.next(err) orelse return err;
+                _ = self.accept_error_count.fetchAdd(1, .monotonic);
                 if (pause_ms > 0) try self.io.sleep(.fromMilliseconds(pause_ms), .awake);
                 continue;
             };
@@ -510,8 +522,8 @@ pub const GrpcServer = struct {
             // sockets. The accept loop blocks here until a thread
             // exits and posts a permit, applying back-pressure all the
             // way up to the kernel listen queue.
-            self.conn_sem.waitUncancelable(self.io);
-            if (self.stopping.load(.acquire)) {
+            // Connections without a call make room for new ones.
+            if (!self.takePlace()) {
                 stream_.close(self.io);
                 return;
             }
@@ -553,6 +565,29 @@ pub const GrpcServer = struct {
         }
     }
 
+    /// Get a permit for one more connection. False when the server stops.
+    fn takePlace(self: *GrpcServer) bool {
+        while (!self.stopping.load(.acquire)) {
+            {
+                self.conn_sem.mutex.lockUncancelable(self.io);
+                defer self.conn_sem.mutex.unlock(self.io);
+                if (self.conn_sem.permits > 0) {
+                    self.conn_sem.permits -= 1;
+                    return true;
+                }
+            }
+            if (self.connections.makeRoom(self.io, self.require_auth)) {
+                if (self.evictions % 100 == 0) std.log.warn("every connection is taken; closing unused ones", .{});
+                self.evictions +%= 1;
+            }
+            self.io.sleep(.fromMilliseconds(FULL_PAUSE_MS), .awake) catch {};
+        }
+        return false;
+    }
+
+    /// How often to look for a free place while there is none.
+    const FULL_PAUSE_MS = 20;
+
     /// Enforces `deadlines` while `start` runs.
     fn watchConnections(self: *GrpcServer, watching: *std.atomic.Value(u32)) void {
         const interval: std.Io.Clock.Duration = .{
@@ -571,10 +606,19 @@ pub const GrpcServer = struct {
         // matter how handleConnection returned.
         defer self.conn_sem.post(self.io);
         self.handleConnection(connection) catch |err| {
+            // The client left during the handshakes.
+            if (isDisconnect(err)) return;
             _ = self.conn_error_count.fetchAdd(1, .monotonic);
             // Logged when it was closed.
             if (connection.expired.load(.acquire)) return;
             std.log.err("Connection handling failed: {}", .{err});
+        };
+    }
+
+    fn isDisconnect(err: anyerror) bool {
+        return switch (err) {
+            error.ConnectionClosed, error.ConnectionResetByPeer, error.EndOfStream, error.BrokenPipe, error.SocketUnconnected => true,
+            else => false,
         };
     }
 
@@ -782,6 +826,8 @@ pub const GrpcServer = struct {
 /// a server that serves one request at a time per connection.
 pub const MAX_PENDING_REQUESTS: usize = 64;
 
+/// gRPC status 4 — DEADLINE_EXCEEDED.
+const GRPC_STATUS_DEADLINE_EXCEEDED: u8 = 4;
 /// gRPC status 8 — RESOURCE_EXHAUSTED.
 const GRPC_STATUS_RESOURCE_EXHAUSTED: u8 = 8;
 /// gRPC status 12 — UNIMPLEMENTED.
@@ -1005,6 +1051,7 @@ const OpenStream = struct {
     req: PendingRequest,
     /// The body received so far. Only this stream's DATA goes in here.
     body: std.ArrayList(u8) = .empty,
+    opened_ms: i64,
     /// `content-length` request header, if present (§8.1.2.6).
     content_length: ?u64 = null,
     /// DATA payload bytes received so far (padding excluded).
@@ -1198,6 +1245,7 @@ fn readFrames(ctx: *ConnReader) !void {
                 (open.contains(frame.stream_id) or frame.stream_id > highest_before);
             try closeStream(ctx, &state, frame.stream_id, f.code, client_may_send);
         }
+        try refuseSlowRequests(ctx, &state);
         const carries_request = frame.frame_type == @intFromEnum(http2.frame.FrameType.DATA) or
             frame.frame_type == @intFromEnum(http2.frame.FrameType.HEADERS);
         ctx.connection.frameHandled(carries_request, open.count() + pending_bodies.count());
@@ -1217,6 +1265,8 @@ const ReaderState = struct {
     /// streams up to here that are not open are ignored as well: nobody knows
     /// any more who closed them.
     forgotten: u31 = 0,
+    /// When `refuseSlowRequests` last looked.
+    looked_ms: i64 = 0,
     /// Streams that ended by a reset, from either side.
     resets: Budget = .{ .max = 1000 },
     /// Calls refused at their HEADERS.
@@ -1298,6 +1348,28 @@ fn refuse(ctx: *ConnReader, state: *ReaderState, sid: u31, refusal: Refusal, end
     ctx.trans.endStreamWithStatus(sid, refusal.status, refusal.message) catch {};
     if (ended) return dropStream(ctx, state, sid);
     try closeStream(ctx, state, sid, transport.HTTP2_ERROR_NO_ERROR, true);
+}
+
+/// Refuse the requests that have not arrived within `Deadlines.receive_ms`.
+/// Looks once in a quarter of that time, at most once a second.
+fn refuseSlowRequests(ctx: *ConnReader, state: *ReaderState) !void {
+    const limit = std.math.cast(i64, ctx.server.deadlines.receive_ms) orelse return;
+    const now = connections.nowMs();
+    if (limit == 0 or now - state.looked_ms < @min(1000, @divTrunc(limit, 4))) return;
+    state.looked_ms = now;
+    while (slowRequest(state, now - limit)) |st| {
+        const sid = st.req.stream_id;
+        if (st.is_grpc) {
+            try refuse(ctx, state, sid, .{ .status = GRPC_STATUS_DEADLINE_EXCEEDED, .message = "the request took too long to arrive" }, false);
+        } else try closeStream(ctx, state, sid, transport.HTTP2_ERROR_ENHANCE_YOUR_CALM, true);
+    }
+}
+
+/// An open request from before `oldest_ms`.
+fn slowRequest(state: *ReaderState, oldest_ms: i64) ?*const OpenStream {
+    var it = state.open.valueIterator();
+    while (it.next()) |st| if (st.opened_ms < oldest_ms) return st;
+    return null;
 }
 
 /// Text from the peer for the log: control characters and the like come out
@@ -1498,10 +1570,12 @@ fn handleFrame(
                 return null;
             }
             state.had_call = state.had_call or info.is_grpc;
+            if (info.is_grpc and self.require_auth) ctx.connection.called.store(true, .release);
 
             var st: OpenStream = .{
                 .req = .{ .stream_id = sid, .buffer = &.{} },
                 .content_length = info.content_length,
+                .opened_ms = connections.nowMs(),
                 .is_grpc = info.is_grpc,
                 .is_head = info.is_head,
             };
@@ -1608,6 +1682,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
             ctx.connection.streamEnded();
         }
         done.req.buffer = try done.body.toOwnedSlice(ctx.server.allocator);
+        ctx.connection.called.store(true, .release);
         enqueue(ctx, done.req);
         return null;
     }
@@ -1705,4 +1780,9 @@ test "text from a peer takes a bounded place in the log" {
     const text = try std.fmt.bufPrint(&out, "{f}", .{printable(&long)});
     try std.testing.expect(text.len <= 4 * MAX_METHOD_BYTES);
     try std.testing.expectEqualStrings("/a\\x0ab", try std.fmt.bufPrint(&out, "{f}", .{printable("/a\nb")}));
+}
+
+test "no address may take every connection by default" {
+    for ([_][2]usize{ .{ 1024, 512 }, .{ 16, 8 }, .{ 3, 1 }, .{ 1, 1 } }) |case|
+        try std.testing.expectEqual(case[1], GrpcServer.defaultPerAddress(case[0]));
 }

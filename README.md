@@ -35,8 +35,20 @@ grpc-zig is an **experimental v0.1.x library**. Read this before exposing a serv
   per-stream flow-credit timeout 30 s (`GRPC_ZIG_FLOW_CREDIT_TIMEOUT_MS`),
   buffered request bytes per connection (`GRPC_ZIG_MAX_CONN_BUFFERED_BYTES`),
   connections per address half of the total (`GRPC_ZIG_MAX_CONNS_PER_ADDR`, 0 = off),
-  time limits for handshake 30 s, idle 60 min, request 60 s and write 30 s
-  (`GRPC_ZIG_{HANDSHAKE,IDLE,REQUEST,WRITE}_TIMEOUT_MS`).
+  time limits for handshake 30 s, first call 30 s, idle 60 min, request 60 s
+  without progress and 10 min in total (`RECEIVE`), and write 30 s
+  (`GRPC_ZIG_{HANDSHAKE,FIRST_CALL,IDLE,REQUEST,RECEIVE,WRITE}_TIMEOUT_MS`, 0 = off).
+- **A connection has to be used.** One without a call that passes the auth gate
+  (without a gate: that arrives completely) is closed after the first-call
+  limit, so open connections when they are needed or raise it. When every
+  connection is taken, the one that has been unused for longest makes room.
+- **Behind a proxy or NAT** all clients share one address and so its connection
+  limit. Raise `GRPC_ZIG_MAX_CONNS_PER_ADDR` there to nearly
+  `GRPC_ZIG_MAX_CONNS` and let the proxy limit its clients.
+- **Tokens are checked when a call arrives,** at its HEADERS. A call whose
+  request takes long to arrive, or that waits for the calls before it, still
+  runs if the token expires in the meantime; the receive limit bounds the
+  former. Handlers that need more must check for themselves.
 - Vulnerability reports: see [SECURITY.md](SECURITY.md).
 
 ## 🚀 Quick Start

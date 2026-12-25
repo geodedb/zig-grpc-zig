@@ -27,6 +27,10 @@ fn expectEcho(c: *Client, sid: u31) !void {
     try testing.expectEqualStrings("hello", (try c.await(sid)).message());
 }
 
+fn firstEcho(c: *Client) !void {
+    try expectEcho(c, 1);
+}
+
 test "the accept loop survives running out of file descriptors" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var ts = try TestServer.start(try echoServer());
@@ -48,8 +52,11 @@ test "the accept loop survives running out of file descriptors" {
         return err;
     };
     defer second.deinit();
-    testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+    var tries: u32 = 0;
+    while (ts.server.accept_error_count.load(.monotonic) == 0 and tries < 2000) : (tries += 1)
+        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
     try std.posix.setrlimit(.NOFILE, old);
+    try testing.expect(ts.server.accept_error_count.load(.monotonic) > 0);
 
     try expectEcho(&second, 1);
     var third = try Client.connect(ts.server.server.socket.address);
@@ -110,12 +117,20 @@ test "a client that does not finish the handshake is disconnected" {
     var partial = try Client.connectRaw(ts.server.server.socket.address);
     defer partial.deinit();
     try support.writeAll(partial.io, partial.stream, transport.HTTP2_PREFACE[0..10]);
-    var good = try Client.connect(ts.server.server.socket.address);
+    var good = try Client.connectAndCall(ts.server.server.socket.address, firstEcho);
     defer good.deinit();
     try silent.awaitClose();
     try partial.awaitClose();
     // The deadline ends with the handshake.
-    try expectEcho(&good, 1);
+    try expectEcho(&good, 3);
+}
+
+fn slowCall(c: *Client) !void {
+    const m = try support.grpcMessage(c.a, "slow");
+    defer c.a.free(m);
+    try c.headers(1, "/Slow", &.{}, false);
+    try c.data(1, m, true);
+    try testing.expectEqualStrings("slow", (try c.await(1)).message());
 }
 
 test "a connection without calls is closed after the idle time" {
@@ -124,14 +139,9 @@ test "a connection without calls is closed after the idle time" {
     try s.handlers.append(s.allocator, .{ .name = "/Slow", .handler_fn = slowHandler });
     var ts = try TestServer.start(s);
     defer ts.deinit();
-    var c = try Client.connect(ts.server.server.socket.address);
-    defer c.deinit();
     // A call that takes longer than the idle time is not idle.
-    const m = try support.grpcMessage(c.a, "slow");
-    defer c.a.free(m);
-    try c.headers(1, "/Slow", &.{}, false);
-    try c.data(1, m, true);
-    try testing.expectEqualStrings("slow", (try c.await(1)).message());
+    var c = try Client.connectAndCall(ts.server.server.socket.address, slowCall);
+    defer c.deinit();
     try c.awaitClose();
 }
 
@@ -142,8 +152,9 @@ test "a request that makes no progress ends the connection" {
     defer ts.deinit();
     var c = try Client.connect(ts.server.server.socket.address);
     defer c.deinit();
-    try c.headers(1, "/Echo", &.{}, false);
-    try c.data(1, "\x00\x00", false);
+    // The limit may have run out before they are written.
+    c.headers(1, "/Echo", &.{}, false) catch {};
+    c.data(1, "\x00\x00", false) catch {};
     try c.awaitClose();
 }
 

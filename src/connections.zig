@@ -10,6 +10,13 @@ const compat = @import("compat.zig");
 pub const Deadlines = struct {
     /// From accept to the end of the TLS and HTTP/2 handshakes.
     handshake_ms: u64 = 30_000,
+    /// From the end of the handshakes to the first call: one that passed the
+    /// auth gate, or without a gate one that arrived completely. Nothing else
+    /// the client sends extends it.
+    first_call_ms: u64 = 30_000,
+    /// For one request to arrive, from HEADERS to END_STREAM. Past it only
+    /// that stream is refused.
+    receive_ms: u64 = 10 * 60_000,
     /// Without a call and without any frame from the client.
     idle_ms: u64 = 60 * 60_000,
     /// Without HEADERS or DATA while the only calls are incomplete requests.
@@ -21,7 +28,7 @@ pub const Deadlines = struct {
     /// second when the limits are long.
     pub fn intervalMs(self: Deadlines) u64 {
         var shortest: u64 = 4000;
-        for ([_]u64{ self.handshake_ms, self.idle_ms, self.request_ms, self.write_ms }) |ms| {
+        for ([_]u64{ self.handshake_ms, self.first_call_ms, self.idle_ms, self.request_ms, self.write_ms }) |ms| {
             if (ms > 0) shortest = @min(shortest, ms);
         }
         return @max(shortest / 4, 10);
@@ -52,6 +59,13 @@ pub const Connection = struct {
     accepted_ms: i64,
     /// The handshakes are finished.
     ready: std.atomic.Value(bool) = .init(false),
+    /// When they were; written before `ready`.
+    ready_ms: i64 = 0,
+    /// The connection has had its first call, see `Deadlines.first_call_ms`.
+    called: std.atomic.Value(bool) = .init(false),
+    /// `Connections.makeRoom` asked it to end; 0: not. Guarded by
+    /// `Connections.mutex`.
+    evicted_ms: i64 = 0,
     /// Last frame from the client, or last call that ended.
     active_ms: std.atomic.Value(i64),
     /// Last HEADERS or DATA from the client, or last call that ended.
@@ -78,6 +92,7 @@ pub const Connection = struct {
 
     pub fn handshakeDone(self: *Connection) void {
         self.touch();
+        self.ready_ms = nowMs();
         self.ready.store(true, .release);
     }
 
@@ -106,6 +121,7 @@ pub const Connection = struct {
         if (!self.ready.load(.acquire))
             return if (past(self.accepted_ms, limits.handshake_ms, now)) "handshake" else null;
         if (past(self.write_since_ms.load(.acquire), limits.write_ms, now)) return "write";
+        if (!self.called.load(.acquire) and past(self.ready_ms, limits.first_call_ms, now)) return "first call";
         const active = self.active_streams.load(.acquire);
         if (active == 0)
             return if (past(self.active_ms.load(.monotonic), limits.idle_ms, now)) "idle" else null;
@@ -114,6 +130,15 @@ pub const Connection = struct {
         if (active <= self.waiting_streams.load(.acquire) and
             past(self.progress_ms.load(.monotonic), limits.request_ms, now)) return "request";
         return null;
+    }
+
+    /// Since when nobody has needed this connection, or null when it has a
+    /// call. `gated`: a call needs a token, so what a connection does before
+    /// its first call is none.
+    fn unusedSince(self: *const Connection, gated: bool) ?i64 {
+        const called = self.called.load(.acquire);
+        if (self.active_streams.load(.acquire) > 0 and (called or !gated)) return null;
+        return if (called) self.progress_ms.load(.monotonic) else self.accepted_ms;
     }
 
     fn past(since_ms: i64, limit_ms: u64, now: i64) bool {
@@ -227,6 +252,44 @@ pub const Connections = struct {
         }
     }
 
+    /// A connection is left alone for this long after it was accepted and
+    /// after each call.
+    const MIN_UNUSED_MS = 250;
+    /// How long to wait for a connection that was asked to end.
+    const EVICTION_MS = 1000;
+
+    /// Every place is taken: end the connection that has been unused for the
+    /// longest time, first among those that never had a call. Returns whether
+    /// one was asked to end. It has to be called again until there is room.
+    pub fn makeRoom(self: *Connections, io: std.Io, gated: bool) bool {
+        const now = nowMs();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var best: ?*Connection = null;
+        var best_since: i64 = 0;
+        var it = self.list.first;
+        while (it) |node| : (it = node.next) {
+            const connection: *Connection = @fieldParentPtr("node", node);
+            if (connection.evicted_ms > 0 and !connection.done.load(.acquire) and now - connection.evicted_ms < EVICTION_MS) return false;
+            if (!connection.open or connection.expired.load(.monotonic)) continue;
+            const since = connection.unusedSince(gated) orelse continue;
+            if (now - since < MIN_UNUSED_MS) continue;
+            if (best) |b| {
+                const called = connection.called.load(.acquire);
+                const best_called = b.called.load(.acquire);
+                if (called and !best_called) continue;
+                if (called == best_called and since >= best_since) continue;
+            }
+            best = connection;
+            best_since = since;
+        }
+        const connection = best orelse return false;
+        connection.evicted_ms = now;
+        connection.expired.store(true, .release);
+        _ = std.c.shutdown(connection.stream.socket.handle, 2);
+        return true;
+    }
+
     /// End every connection and wait for all threads. Nothing may be added
     /// any more. A handler that is running is waited for.
     pub fn closeAll(self: *Connections, io: std.Io) void {
@@ -261,5 +324,5 @@ test "samePeer" {
 test "intervalMs" {
     try std.testing.expectEqual(1000, (Deadlines{}).intervalMs());
     try std.testing.expectEqual(50, (Deadlines{ .request_ms = 200 }).intervalMs());
-    try std.testing.expectEqual(1000, (Deadlines{ .handshake_ms = 0, .idle_ms = 0, .request_ms = 0, .write_ms = 0 }).intervalMs());
+    try std.testing.expectEqual(1000, (Deadlines{ .handshake_ms = 0, .first_call_ms = 0, .idle_ms = 0, .request_ms = 0, .write_ms = 0 }).intervalMs());
 }
