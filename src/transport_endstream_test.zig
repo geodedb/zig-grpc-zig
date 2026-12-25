@@ -29,11 +29,14 @@ const http2 = struct {
 const Capture = struct {
     out: std.ArrayList(u8) = .empty,
     allocator: std.mem.Allocator,
+    /// Most bytes one write takes, like a socket whose buffer is nearly full.
+    max_write: usize = std.math.maxInt(usize),
 
     fn writeFn(ctx: *anyopaque, data: []const u8) anyerror!usize {
         const self: *Capture = @ptrCast(@alignCast(ctx));
-        try self.out.appendSlice(self.allocator, data);
-        return data.len;
+        const n = @min(data.len, self.max_write);
+        try self.out.appendSlice(self.allocator, data[0..n]);
+        return n;
     }
 
     fn readFn(_: *anyopaque, _: []u8) anyerror!usize {
@@ -199,4 +202,29 @@ test "endStreamWithStatus with multi-digit status code encodes as decimal ASCII"
         0x40, 11, 'g', 'r', 'p', 'c', '-', 's', 't', 'a', 't', 'u', 's', 2, '1', '2',
     };
     try testing.expectEqualSlices(u8, &expected, payload);
+}
+
+test "a frame is written completely when the socket takes it in parts" {
+    const allocator = testing.allocator;
+    var whole = Capture{ .allocator = allocator };
+    defer whole.out.deinit(allocator);
+    var parts = Capture{ .allocator = allocator, .max_write = 3 };
+    defer parts.out.deinit(allocator);
+    for ([_]*Capture{ &whole, &parts }) |capture| {
+        var trans = try buildCapturingTransport(allocator, capture);
+        defer freeTransport(&trans);
+        try trans.endStreamWithStatus(1, 16, "unauthenticated");
+        trans.maybeRefillRecvWindow(0, 1 << 20);
+        trans.emitGoaway(transport.HTTP2_ERROR_NO_ERROR);
+    }
+    try testing.expectEqualSlices(u8, whole.out.items, parts.out.items);
+}
+
+test "a socket that takes nothing is an error" {
+    const allocator = testing.allocator;
+    var capture = Capture{ .allocator = allocator, .max_write = 0 };
+    defer capture.out.deinit(allocator);
+    var trans = try buildCapturingTransport(allocator, &capture);
+    defer freeTransport(&trans);
+    try testing.expectError(error.ConnectionClosed, trans.endStreamWithStatus(1, 16, "x"));
 }

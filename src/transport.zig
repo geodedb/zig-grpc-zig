@@ -590,8 +590,18 @@ pub const Transport = struct {
         return self.io.vtable.netRead(self.io.userdata, self.stream.socket.handle, &bufs);
     }
 
-    /// Low-level socket write. Caller MUST hold `write_mutex`.
-    fn ioWriteLocked(self: *Transport, data: []const u8) !usize {
+    /// Write all of `data`; a socket may take less than it is offered.
+    /// Caller MUST hold `write_mutex`.
+    fn ioWriteLocked(self: *Transport, data: []const u8) !void {
+        var rest = data;
+        while (rest.len > 0) {
+            const n = try self.ioWriteSome(rest);
+            if (n == 0) return TransportError.ConnectionClosed;
+            rest = rest[n..];
+        }
+    }
+
+    fn ioWriteSome(self: *Transport, data: []const u8) !usize {
         if (self.tls_io) |tio| return tio.write_fn(tio.ctx, data);
         // `std.Io.Threaded.netWritePosix` indexes `data[data.len - 1]`
         // unconditionally, so passing `&.{}` as the additional-buffers
@@ -603,10 +613,10 @@ pub const Transport = struct {
         return self.io.vtable.netWrite(self.io.userdata, self.stream.socket.handle, "", &trailing, 1);
     }
 
-    /// Single-shot socket write, takes the write_mutex internally. Used by
+    /// Socket write that takes the write_mutex internally. Used by
     /// callers that emit a single self-contained chunk (the HTTP/2 preface,
     /// for example) where atomicity with surrounding frames isn't required.
-    fn ioWrite(self: *Transport, data: []const u8) !usize {
+    fn ioWrite(self: *Transport, data: []const u8) !void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         return self.ioWriteLocked(data);
@@ -638,7 +648,7 @@ pub const Transport = struct {
 
     fn setupHttp2Client(self: *Transport) !void {
         // Client sends HTTP/2 connection preface
-        _ = try self.ioWrite(HTTP2_PREFACE);
+        try self.ioWrite(HTTP2_PREFACE);
 
         // Send initial SETTINGS frame advertising our non-default values
         // (INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE, MAX_CONCURRENT_STREAMS,
@@ -1084,7 +1094,7 @@ pub const Transport = struct {
             if (credit > 0) {
                 const bytes = buildWindowUpdateFrame(self.allocator, 0, credit) catch return;
                 defer self.allocator.free(bytes);
-                _ = self.ioWrite(bytes) catch return;
+                self.ioWrite(bytes) catch return;
                 self.conn_recv_window = ADVERTISED_INITIAL_WINDOW_SIZE;
             }
         }
@@ -1098,7 +1108,7 @@ pub const Transport = struct {
             if (credit > 0) {
                 const bytes = buildWindowUpdateFrame(self.allocator, stream_id, credit) catch return;
                 defer self.allocator.free(bytes);
-                _ = self.ioWrite(bytes) catch return;
+                self.ioWrite(bytes) catch return;
                 self.stream_recv_windows[idx] = ADVERTISED_INITIAL_WINDOW_SIZE;
             }
         }
@@ -1339,7 +1349,7 @@ pub const Transport = struct {
     pub fn emitGoawayFrameSizeError(self: *Transport) void {
         const bytes = buildGoawayFrameSizeError(self.allocator, self.last_stream_id) catch return;
         defer self.allocator.free(bytes);
-        _ = self.ioWrite(bytes) catch {};
+        self.ioWrite(bytes) catch {};
     }
 
     /// Send a GOAWAY carrying `error_code`. Best-effort (see
@@ -1347,7 +1357,7 @@ pub const Transport = struct {
     pub fn emitGoaway(self: *Transport, error_code: u32) void {
         const bytes = buildGoawayFrame(self.allocator, self.last_stream_id, error_code) catch return;
         defer self.allocator.free(bytes);
-        _ = self.ioWrite(bytes) catch {};
+        self.ioWrite(bytes) catch {};
     }
 
     /// Send a GOAWAY with PROTOCOL_ERROR. Best-effort (see
@@ -1355,7 +1365,7 @@ pub const Transport = struct {
     pub fn emitGoawayProtocolError(self: *Transport) void {
         const bytes = buildGoawayFrame(self.allocator, self.last_stream_id, HTTP2_ERROR_PROTOCOL_ERROR) catch return;
         defer self.allocator.free(bytes);
-        _ = self.ioWrite(bytes) catch {};
+        self.ioWrite(bytes) catch {};
     }
 
     /// Apply the parameters in a peer SETTINGS frame payload. Each entry
@@ -1518,9 +1528,9 @@ pub const Transport = struct {
         header[7] = @intCast((@as(u32, stream_id) >> 8) & 0xFF);
         header[8] = @intCast(@as(u32, stream_id) & 0xFF);
 
-        _ = try self.ioWriteLocked(&header);
+        try self.ioWriteLocked(&header);
         if (payload.len > 0) {
-            _ = try self.ioWriteLocked(payload);
+            try self.ioWriteLocked(payload);
         }
     }
 
@@ -1613,7 +1623,7 @@ pub const Transport = struct {
         const credit: u32 = @intCast(credit_i64);
         const bytes = try buildWindowUpdateFrame(self.allocator, 0, credit);
         defer self.allocator.free(bytes);
-        _ = try self.ioWrite(bytes);
+        try self.ioWrite(bytes);
         self.conn_recv_window = ADVERTISED_INITIAL_WINDOW_SIZE;
     }
 
