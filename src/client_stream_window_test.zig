@@ -14,7 +14,8 @@ const ScriptedServer = support.ScriptedServer;
 
 /// The first odd id past the arrays.
 const first_id = transport.MAX_TRACKED_STREAMS + 1;
-const large = 300_000;
+/// More than one window of 1 MiB.
+const large = 1_200_000;
 const reply = "\x00\x00\x00\x00\x02ok";
 const headers = "\x88";
 

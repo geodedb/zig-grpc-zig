@@ -34,10 +34,18 @@ fn streamHandler(request: []const u8, _: []const u8, trans: *transport.Transport
     try trans.endStream();
 }
 
+var counted: std.atomic.Value(u32) = .init(0);
+
+fn countHandler(_: []const u8, _: []const u8, trans: *transport.Transport, _: std.mem.Allocator) anyerror!void {
+    _ = counted.fetchAdd(1, .monotonic);
+    try trans.writeMessage("");
+}
+
 fn startServer(credit_timeout_ns: u64) !TestServer {
     const s = try TestServer.create();
     try s.handlers.append(s.allocator, .{ .name = "/Large", .handler_fn = largeHandler });
     try s.handlers.append(s.allocator, .{ .name = "/Stream", .handler_fn = streamHandler });
+    try s.handlers.append(s.allocator, .{ .name = "/Count", .handler_fn = countHandler });
     s.flow_credit_timeout_ns = credit_timeout_ns;
     return TestServer.start(s);
 }
@@ -292,4 +300,29 @@ test "a reset in the middle of a response costs no credit of the connection" {
 
 test {
     _ = @import("send_limit.zig");
+}
+
+test "a request that is reset while it is queued does not run" {
+    // Streams on both sides of `MAX_TRACKED_STREAMS`.
+    for ([_]u31{ 3, 2001 }) |sid| {
+        errdefer std.debug.print("stream {d}\n", .{sid});
+        counted.store(0, .monotonic);
+        var ts = try startServer(20 * std.time.ns_per_s);
+        defer ts.deinit();
+        var c = try connect(&ts);
+        defer c.deinit();
+        // The handlers of a connection run one after the other, and this one
+        // waits for credit.
+        try sendRequest(&c, 1, "/Large", 100_000);
+        while (try received(&c, 1) < window) try c.step();
+        try sendRequest(&c, sid, "/Count", 0);
+        try c.frame(.RST_STREAM, 0, sid, "\x00\x00\x00\x08");
+        try sendRequest(&c, sid + 2, "/Count", 0);
+        try c.frame(.PING, 0, 0, "12345678");
+        while (c.ping_acks == 0) try c.step();
+        try c.windowUpdate(1, 1 << 20);
+        try c.windowUpdate(0, 1 << 20);
+        try testing.expectEqual(@as(?u8, 0), (try c.await(sid + 2)).status);
+        try testing.expectEqual(1, counted.load(.monotonic));
+    }
 }
