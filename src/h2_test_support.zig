@@ -354,6 +354,8 @@ pub const ScriptedServer = struct {
     pub const Options = struct {
         /// SETTINGS payload of the server.
         settings: []const u8 = "",
+        /// Say GOAWAY after the SETTINGS, before their ACK.
+        goaway_in_handshake: bool = false,
         /// Extra connection window granted in the handshake.
         conn_window_increment: u32 = 1 << 20,
     };
@@ -401,6 +403,7 @@ pub const ScriptedServer = struct {
         try c.readExact(&preface);
         try testing.expectEqualStrings(transport.HTTP2_PREFACE, &preface);
         try c.frame(.SETTINGS, 0, 0, self.options.settings);
+        if (self.options.goaway_in_handshake) try c.frame(.GOAWAY, 0, 0, &(.{0} ** 8));
         try c.frame(.SETTINGS, 1, 0, "");
         if (self.options.conn_window_increment > 0) try c.windowUpdate(0, self.options.conn_window_increment);
         try self.script(&c);

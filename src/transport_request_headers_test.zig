@@ -137,8 +137,7 @@ test "writeRequestHeadersWithMetadata appends authorization metadata to HPACK ou
     // GAP-0002: per-RPC metadata supplied by the client (e.g. an
     // `authorization: <jwt>` header) must reach the wire. The encoder
     // gains a metadata-aware variant that emits each entry as an HPACK
-    // Literal-with-Incremental-Indexing header (0x40 prefix, length-prefixed
-    // name, length-prefixed value) AFTER the canonical request headers.
+    // literal (prefix, length-prefixed name, length-prefixed value) AFTER the canonical request headers.
     const allocator = testing.allocator;
 
     var meta: std.StringHashMapUnmanaged([]const u8) = .empty;
@@ -153,11 +152,11 @@ test "writeRequestHeadersWithMetadata appends authorization metadata to HPACK ou
     );
     defer allocator.free(bytes);
 
-    // The canonical headers plus a single LIE-literal-name entry for
+    // The canonical headers plus a single literal entry for
     // `authorization: Bearer xyz123` must appear. Search for the entry
-    // signature: 0x40, len("authorization") = 13, then "authorization",
+    // signature: 0x10 (never indexed), len("authorization") = 13, then "authorization",
     // then len("Bearer xyz123") = 13, then "Bearer xyz123".
-    const sig_prefix = [_]u8{ 0x40, 13 } ++ "authorization".* ++ [_]u8{13} ++ "Bearer xyz123".*;
+    const sig_prefix = [_]u8{ 0x10, 13 } ++ "authorization".* ++ [_]u8{13} ++ "Bearer xyz123".*;
     const found = std.mem.indexOf(u8, bytes, &sig_prefix);
     try testing.expect(found != null);
 

@@ -56,6 +56,8 @@ pub const StreamSlot = struct {
     status: response.Status = .{},
     end_stream: bool = false,
     err: ?anyerror = null,
+    /// `err` is a fault found here; the server may still be sending.
+    failed_here: bool = false,
     mutex: std.Io.Mutex = .init,
     cond: Signal = .{},
 
@@ -100,6 +102,7 @@ pub fn deliverData(
     if (slot.end_stream) return;
     takeMessages(slot, allocator, payload, max_recv_message_bytes) catch |err| {
         slot.err = err;
+        slot.failed_here = true;
         slot.end_stream = true;
         return;
     };
@@ -141,6 +144,10 @@ pub const ClientMux = struct {
     streams_mutex: std.Io.Mutex = .init,
     peer: net.IpAddress,
     warned_of_clear_token: std.atomic.Value(bool) = .init(false),
+    /// Calls that are running; `deinit` waits for them. Guarded by
+    /// `streams_mutex`, as is the signal that there are none.
+    calls: usize = 0,
+    calls_ended: std.Io.Condition = .init,
     /// Why no new call is possible: the server has said GOAWAY, or the reader
     /// has stopped.
     /// Guarded by `streams_mutex`.
@@ -169,7 +176,15 @@ pub const ClientMux = struct {
     reader_started: bool = false,
     shutdown: std.atomic.Value(bool) = .init(false),
 
+    /// Connect with the default time limit for the HTTP/2 handshake.
     pub fn init(allocator: Allocator, io: std.Io, host: []const u8, port: u16) !*ClientMux {
+        return initWithTimeout(allocator, io, host, port, transport.DEFAULT_HANDSHAKE_TIMEOUT_NS);
+    }
+
+    /// Like `init` with another time limit for the HTTP/2 handshake, in
+    /// nanoseconds; then `error.DeadlineExceeded`. 0: no limit. The TCP
+    /// connect before it has the limit of the operating system.
+    pub fn initWithTimeout(allocator: Allocator, io: std.Io, host: []const u8, port: u16, handshake_timeout_ns: u64) !*ClientMux {
         const self = try allocator.create(ClientMux);
         errdefer allocator.destroy(self);
 
@@ -189,7 +204,7 @@ pub const ClientMux = struct {
         self.* = .{
             .allocator = allocator,
             .io = io,
-            .transport = try transport.Transport.initClient(allocator, io, conn, authority),
+            .transport = try transport.Transport.initClientWithTimeout(allocator, io, conn, authority, handshake_timeout_ns),
             .compression = compression.Compression.init(allocator),
             .host = host_owned,
             .streams = std.AutoHashMap(u31, *StreamSlot).init(allocator),
@@ -207,6 +222,8 @@ pub const ClientMux = struct {
         return self;
     }
 
+    /// End the connection. Calls that are running fail and are waited for; no
+    /// call may begin any more.
     pub fn deinit(self: *ClientMux) void {
         self.shutdown.store(true, .release);
 
@@ -230,12 +247,36 @@ pub const ClientMux = struct {
         if (self.reader_started) {
             self.reader_thread.join();
         }
+        // Calls that are running fail now. Their threads still use `self`.
+        self.broadcastError(error.ConnectionClosed);
+        self.awaitCalls();
 
         self.transport.deinit();
         self.streams.deinit();
         self.decoder.deinit();
         self.allocator.free(self.host);
         self.allocator.destroy(self);
+    }
+
+    fn beginCall(self: *ClientMux) void {
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        self.calls += 1;
+    }
+
+    /// The last access of a call to `self`.
+    fn endCall(self: *ClientMux) void {
+        const io = self.io;
+        self.streams_mutex.lockUncancelable(io);
+        defer self.streams_mutex.unlock(io);
+        self.calls -= 1;
+        if (self.calls == 0) self.calls_ended.broadcast(io);
+    }
+
+    fn awaitCalls(self: *ClientMux) void {
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        while (self.calls > 0) self.calls_ended.waitUncancelable(self.io, &self.streams_mutex);
     }
 
     fn allocStreamId(self: *ClientMux) error{StreamIdExhausted}!u31 {
@@ -328,6 +369,8 @@ pub const ClientMux = struct {
         compression_alg: compression.Compression.Algorithm,
         metadata: ?*const std.StringHashMapUnmanaged([]const u8),
     ) ![]u8 {
+        self.beginCall();
+        defer self.endCall();
         // Observability seam (C-1 fix). Mirrors the established pattern
         // from `client.zig:117-155`: synthesize a `grpc://authority/path`
         // url, open a client span, close it with gRPC OK on the success
@@ -386,7 +429,11 @@ pub const ClientMux = struct {
             self.transport.writeRstStream(sid, 0x8); // CANCEL
             return err;
         };
-        if (slot.err) |e| return e;
+        if (slot.err) |e| {
+            // The server does not know yet that nobody wants the rest.
+            if (slot.failed_here) self.transport.writeRstStream(sid, 0x8); // CANCEL
+            return e;
+        }
 
         const result = try self.allocator.dupe(u8, slot.data.items);
         observability.endClientSpan(__obs_span, 0); // gRPC OK
@@ -422,6 +469,7 @@ pub const ClientMux = struct {
         if (slot.end_stream) return;
         if (result) |fields| slot.status.read(fields) else |err| {
             slot.err = err;
+            slot.failed_here = true;
             slot.end_stream = true;
         }
         if (frame.flags & http2.frame.FrameFlags.END_STREAM != 0) slot.finish();

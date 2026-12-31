@@ -43,12 +43,26 @@ pub const GrpcClient = struct {
     /// be used for further calls after that. With TLS a limit is
     /// `error.DeadlineUnsupported`: `TlsIo` can only wait without limit.
     call_timeout_ns: u64 = 0,
+    /// Most memory the messages of one `streamCall` may take, with 16 bytes
+    /// for each on top; then it fails with `error.StreamTooLarge`. A single
+    /// message is bounded by `transport.max_recv_message_bytes`.
+    max_stream_bytes: usize = DEFAULT_MAX_STREAM_BYTES,
     peer: net.IpAddress,
     warned_of_clear_token: bool = false,
     /// Why no further call is possible on this connection.
     broken: ?anyerror = null,
 
+    pub const DEFAULT_MAX_STREAM_BYTES = 64 * 1024 * 1024;
+
+    /// Connect with the default time limit for the HTTP/2 handshake.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, host: []const u8, port: u16) !GrpcClient {
+        return initWithTimeout(allocator, io, host, port, transport.DEFAULT_HANDSHAKE_TIMEOUT_NS);
+    }
+
+    /// Like `init` with another time limit for the HTTP/2 handshake, in
+    /// nanoseconds; then `error.DeadlineExceeded`. 0: no limit. The TCP
+    /// connect before it has the limit of the operating system.
+    pub fn initWithTimeout(allocator: std.mem.Allocator, io: std.Io, host: []const u8, port: u16, handshake_timeout_ns: u64) !GrpcClient {
         const address = try net.IpAddress.resolve(io, host, port);
         const connection = try address.connect(io, .{ .mode = .stream });
         errdefer connection.close(io);
@@ -60,7 +74,7 @@ pub const GrpcClient = struct {
         return GrpcClient{
             .allocator = allocator,
             .io = io,
-            .transport = try transport.Transport.initClient(allocator, io, connection, authority),
+            .transport = try transport.Transport.initClientWithTimeout(allocator, io, connection, authority, handshake_timeout_ns),
             .compression = compression.Compression.init(allocator),
             .auth = null,
             .peer = address,
@@ -89,6 +103,8 @@ pub const GrpcClient = struct {
         /// Where the messages go; null: only the first one is kept.
         out: ?*std.ArrayList([]u8),
         first: ?[]u8 = null,
+        /// What `out` has got, as `max_stream_bytes` counts it.
+        delivered_bytes: usize = 0,
 
         fn deinit(self: *Exchange, allocator: std.mem.Allocator) void {
             self.buffer.deinit(allocator);
@@ -192,11 +208,44 @@ pub const GrpcClient = struct {
         if (x.out == null and x.first != null) return;
         const message = try x.status.unpack(self.allocator, raw, self.transport.max_recv_message_bytes);
         errdefer self.allocator.free(message);
+        x.delivered_bytes += message.len + @sizeOf([]u8);
+        if (x.delivered_bytes > self.max_stream_bytes) return error.StreamTooLarge;
         if (x.out) |out| try out.append(self.allocator, message) else x.first = message;
     }
 
     pub fn setAuth(self: *GrpcClient, secret_key: []const u8) !void {
         self.auth = auth.Auth.init(self.allocator, secret_key);
+    }
+
+    /// The token of one call, as request metadata.
+    const Credentials = struct {
+        token: ?[]u8 = null,
+        headers: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+        fn deinit(self: *Credentials, allocator: std.mem.Allocator) void {
+            self.headers.deinit(allocator);
+            if (self.token) |token| allocator.free(token);
+        }
+
+        fn metadata(self: *const Credentials) ?*const std.StringHashMapUnmanaged([]const u8) {
+            return if (self.token == null) null else &self.headers;
+        }
+    };
+
+    /// Empty unless `setAuth` was called. The caller calls its `deinit`.
+    fn credentials(self: *GrpcClient) !Credentials {
+        var result: Credentials = .{};
+        errdefer result.deinit(self.allocator);
+        if (self.auth) |*auth_client| {
+            const token = try auth_client.generateToken("client", 3600);
+            result.token = token;
+            try result.headers.put(self.allocator, "authorization", token);
+            if (!self.warned_of_clear_token and auth.sendsTokenInClear(self.peer, self.transport.tls_io != null)) {
+                self.warned_of_clear_token = true;
+                std.log.warn("sending an authorization token without TLS to another host", .{});
+            }
+        }
+        return result;
     }
 
     /// Server-streaming RPC: send a single request, then read messages until
@@ -209,7 +258,8 @@ pub const GrpcClient = struct {
     /// server names in `grpc-encoding`.
     ///
     /// When the call ends with a status other than OK, that is returned as
-    /// one of `StatusError`; `out` has the messages that came before it.
+    /// one of `StatusError`; `out` has the messages that came before it, also
+    /// after `error.StreamTooLarge`, see `max_stream_bytes`.
     pub fn streamCall(
         self: *GrpcClient,
         method_path: []const u8,
@@ -217,6 +267,8 @@ pub const GrpcClient = struct {
         compression_alg: compression.Compression.Algorithm,
         out: *std.ArrayList([]u8),
     ) !void {
+        var creds = try self.credentials();
+        defer creds.deinit(self.allocator);
         const compressed = try self.compression.compress(request, compression_alg);
         defer self.allocator.free(compressed);
 
@@ -225,7 +277,7 @@ pub const GrpcClient = struct {
             .out = out,
         };
         defer x.deinit(self.allocator);
-        try self.exchange(&x, method_path, compressed, null);
+        try self.exchange(&x, method_path, compressed, creds.metadata());
     }
 
     /// Unary RPC: returns the response message, owned by the caller. A status
@@ -261,25 +313,9 @@ pub const GrpcClient = struct {
         defer __obs_span.end(null);
         errdefer observability.endClientSpan(__obs_span, 13); // gRPC INTERNAL
 
-        // Add auth token if available. Closes GAP-0002: the headers map
-        // is now passed through to the transport instead of being thrown
-        // away after construction. Token bytes are owned by `headers`
-        // until after writeRequestWithMetadata returns.
-        var headers: std.StringHashMapUnmanaged([]const u8) = .empty;
-        defer headers.deinit(self.allocator);
-
-        var token_owned: ?[]u8 = null;
-        defer if (token_owned) |t| self.allocator.free(t);
-
-        if (self.auth) |*auth_client| {
-            const token = try auth_client.generateToken("client", 3600);
-            token_owned = token;
-            try headers.put(self.allocator, "authorization", token);
-            if (!self.warned_of_clear_token and auth.sendsTokenInClear(self.peer, self.transport.tls_io != null)) {
-                self.warned_of_clear_token = true;
-                std.log.warn("sending an authorization token without TLS to another host", .{});
-            }
-        }
+        // Closes GAP-0002: the token goes out as request metadata.
+        var creds = try self.credentials();
+        defer creds.deinit(self.allocator);
 
         // Compress request
         const compressed = try self.compression.compress(request, compression_alg);
@@ -290,7 +326,7 @@ pub const GrpcClient = struct {
             .out = null,
         };
         defer x.deinit(self.allocator);
-        try self.exchange(&x, method_path, compressed, if (headers.count() == 0) null else &headers);
+        try self.exchange(&x, method_path, compressed, creds.metadata());
         const result = x.first orelse return transport.TransportError.StreamEndedWithoutMessage;
         x.first = null;
         observability.endClientSpan(__obs_span, 0); // gRPC OK

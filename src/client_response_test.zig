@@ -290,7 +290,13 @@ test "a call after the end of the connection fails at once" {
         const c = try mux_mod.ClientMux.init(testing.allocator, testing.io, "127.0.0.1", server.port());
         defer c.deinit();
         // The reader takes in the GOAWAY on its own.
-        try testing.io.sleep(.fromMilliseconds(300), .awake);
+        var tries: u32 = 0;
+        while (tries < 2000) : (tries += 1) {
+            c.streams_mutex.lockUncancelable(testing.io);
+            defer c.streams_mutex.unlock(testing.io);
+            if (c.closed != null) break;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
         c.call_timeout_ns = 3 * std.time.ns_per_s;
         try testing.expectError(error.GoAway, c.call("/M", "x", .none));
     }
@@ -369,23 +375,40 @@ fn cutOff(comptime bytes: []const u8) ScriptedServer.Script {
             const sid = try awaitRequest(p);
             try p.frame(.HEADERS, FF.END_HEADERS, sid, &transport.RESPONSE_HEADERS_BYTES);
             try support.writeAll(p.io, p.stream, bytes);
+            part_sent.store(true, .release);
         }
     }.run;
+}
+
+/// Set when `cutOff` has written its part of a frame.
+var part_sent: std.atomic.Value(bool) = .init(false);
+
+/// One call with a time limit; whether the part of the frame was there in time.
+fn waitsForRest(comptime C: type, script: ScriptedServer.Script, limit_ms: u64) !bool {
+    part_sent.store(false, .release);
+    var server: ScriptedServer = undefined;
+    try server.start(script, .{});
+    const in_time = in_time: {
+        var c = try C.init(testing.allocator, testing.io, "127.0.0.1", server.port());
+        defer c.deinit();
+        c.call_timeout_ns = limit_ms * std.time.ns_per_ms;
+        try testing.expectError(error.DeadlineExceeded, c.call("/M", "x", .none));
+        break :in_time part_sent.load(.acquire);
+    };
+    // Where the call ended first, the script may have failed.
+    server.finish() catch |err| if (in_time) return err;
+    return in_time;
 }
 
 test "the time limit also ends the wait for the rest of a frame" {
     // A frame header, and a DATA frame of 100 bytes, that stop in the middle.
     inline for (.{ "\x00\x00\x64\x00", "\x00\x00\x64\x00\x00\x00\x00\x00\x01abc" }) |bytes| {
         inline for (.{ client_mod.GrpcClient, mux_mod.ClientMux }) |C| {
-            var server: ScriptedServer = undefined;
-            try server.start(cutOff(bytes), .{});
-            {
-                var c = try C.init(testing.allocator, testing.io, "127.0.0.1", server.port());
-                defer c.deinit();
-                c.call_timeout_ns = 300 * std.time.ns_per_ms;
-                try testing.expectError(error.DeadlineExceeded, c.call("/M", "x", .none));
+            // A loaded machine may need more than one attempt.
+            var limit_ms: u64 = 300;
+            while (!try waitsForRest(C, cutOff(bytes), limit_ms)) : (limit_ms *= 3) {
+                if (limit_ms > 20_000) return error.TestTimeout;
             }
-            try server.finish();
         }
     }
 }

@@ -167,7 +167,8 @@ fn hpackInt7Encode(out: []u8, prefix_high_bits: u8, value: usize) usize {
 /// Like `writeRequestHeaders` but also encodes per-RPC metadata after the
 /// canonical request headers. Each metadata entry is emitted as an HPACK
 /// Literal-with-Incremental-Indexing header with a literal name (0x40
-/// prefix, length-prefixed name, length-prefixed value).
+/// prefix, length-prefixed name, length-prefixed value), `authorization`
+/// as a never-indexed one (0x10 prefix).
 ///
 /// Closes GAP-0002: prior to this helper the legacy `GrpcClient.call`
 /// constructed a `headers` map but threw it away — `authorization` and
@@ -259,7 +260,9 @@ pub fn writeRequestHeadersWithMetadata(
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
             const value = entry.value_ptr.*;
-            out[i] = 0x40; // LIE, literal name (name index 0)
+            // Literal name (name index 0), with indexing. A token must not
+            // enter anybody's table (RFC 7541 §7.1.3): never indexed.
+            out[i] = if (std.mem.eql(u8, name, "authorization")) 0x10 else 0x40;
             i += 1;
             i += hpackInt7Encode(out[i..], 0x00, name.len);
             @memcpy(out[i .. i + name.len], name);
@@ -368,6 +371,9 @@ pub fn decodeGrpcPrefix(buf: []const u8) error{InvalidGrpcPrefix}!GrpcPrefix {
         @as(u32, buf[4]);
     return .{ .compressed = buf[0] == 1, .msg_len = msg_len };
 }
+
+/// Default time limit of a client for the server's part of the handshake.
+pub const DEFAULT_HANDSHAKE_TIMEOUT_NS: u64 = 30 * std.time.ns_per_s;
 
 /// See `Transport.before_goaway`. `run` is called by the thread that sends
 /// the GOAWAY, once for each.
@@ -543,6 +549,12 @@ pub const Transport = struct {
     }
 
     pub fn initClient(allocator: std.mem.Allocator, io: std.Io, stream_: net.Stream, authority: []const u8) !Transport {
+        return initClientWithTimeout(allocator, io, stream_, authority, DEFAULT_HANDSHAKE_TIMEOUT_NS);
+    }
+
+    /// `handshake_timeout_ns`: how long the server may take for its part of
+    /// the handshake; then `error.DeadlineExceeded`. 0: no limit.
+    pub fn initClientWithTimeout(allocator: std.mem.Allocator, io: std.Io, stream_: net.Stream, authority: []const u8, handshake_timeout_ns: u64) !Transport {
         const authority_owned = try allocator.dupe(u8, authority);
         errdefer allocator.free(authority_owned);
         const windows = try allocStreamWindows(allocator);
@@ -561,7 +573,10 @@ pub const Transport = struct {
             .stream_reset = windows.reset,
         };
 
+        if (handshake_timeout_ns > 0)
+            trans.read_deadline_ns = compat.nanoTimestamp() + handshake_timeout_ns;
         try trans.setupHttp2Client();
+        trans.read_deadline_ns = null;
 
         return trans;
     }
@@ -761,6 +776,8 @@ pub const Transport = struct {
                         try self.writeFrame(.PING, 0x1, 0, ping_data[0..copy_len]);
                     }
                 },
+                // The server takes no call on this connection.
+                @intFromEnum(http2.frame.FrameType.GOAWAY) => return error.GoAway,
                 else => {
                     // Unexpected frame this early; let the application
                     // handle it on the next read.
