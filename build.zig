@@ -349,6 +349,23 @@ pub fn build(b: *std.Build) void {
     const run_client_mux_tests = b.addRunArtifact(client_mux_tests);
     test_step.dependOn(&run_client_mux_tests.step);
 
+    // Requests larger than the flow-control window of the peer (ENG-8296).
+    const request_body_tests = b.addTest(.{
+        .name = "request-body-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/request_body_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    request_body_tests.root_module.linkLibrary(zlib_lib);
+    request_body_tests.root_module.addImport("build_options", build_options_mod);
+    request_body_tests.root_module.addImport("crypto_backend", crypto_backend_mod);
+    const run_request_body_tests = b.addRunArtifact(request_body_tests);
+    test_step.dependOn(&run_request_body_tests.step);
+    const request_body_step = b.step("request-body-test", "Test requests larger than the window of the peer");
+    request_body_step.dependOn(&run_request_body_tests.step);
+
     // SETTINGS_MAX_FRAME_SIZE enforcement tests (closes I3 / GitLab security
     // issue #8). Verifies oversize peer-declared frame lengths are rejected
     // before allocation and that the GOAWAY response carries
@@ -463,12 +480,13 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&hpack_decode_tests.step);
     check_step.dependOn(&max_frame_size_tests.step);
     check_step.dependOn(&flow_control_tests.step);
+    check_step.dependOn(&request_body_tests.step);
     check_step.dependOn(&admission_tests.step);
 
     // Frame-level server tests: a raw HTTP/2 client against a real server on
     // a loopback port.
     const server_wire_step = b.step("server-wire-test", "Run the frame-level server tests");
-    for ([_][]const u8{ "server_request", "server_lifecycle", "server_goaway", "server_limits", "server_answer", "client_response", "client_limits" }) |name| {
+    for ([_][]const u8{ "server_request", "server_lifecycle", "server_goaway", "server_limits", "server_answer", "client_response", "client_limits", "client_stream_window", "server_response", "client_mux_send", "client_send_limit", "client_peer_fault", "client_goaway", "client_wait", "message_encoding" }) |name| {
         const wire_tests = b.addTest(.{
             .name = b.fmt("{s}-tests", .{name}),
             .root_module = b.createModule(.{

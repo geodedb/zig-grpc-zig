@@ -383,3 +383,144 @@ test "a client that resets stream after stream is disconnected" {
     try c.awaitClose();
     try testing.expectEqual(@as(?u32, 0xb), c.goaway);
 }
+
+fn sendBody(c: *Client, sid: u31, body: []const u8) !void {
+    var stream_credit: i64 = c.peer_initial_window;
+    var rest = body;
+    while (rest.len > 0) {
+        if (c.stream_credit.fetchRemove(sid)) |kv| stream_credit += kv.value;
+        const n: usize = @intCast(@min(@min(c.conn_credit, stream_credit), @min(rest.len, 16 * 1024)));
+        if (n == 0) {
+            try c.step();
+            continue;
+        }
+        c.conn_credit -= @intCast(n);
+        stream_credit -= @intCast(n);
+        try c.data(sid, rest[0..n], n == rest.len);
+        rest = rest[n..];
+    }
+}
+
+test "a large request on a stream with a high id gets window updates" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    while (c.peer_initial_window == 65535) try c.step();
+    const text = try c.a.alloc(u8, 2 * 1024 * 1024);
+    defer c.a.free(text);
+    @memset(text, 'z');
+    const m = try support.grpcMessage(c.a, text);
+    defer c.a.free(m);
+    try c.windowUpdate(0, 1 << 24);
+    try c.headers(4097, "/A", &.{}, false);
+    try c.windowUpdate(4097, 1 << 24);
+    try sendBody(&c, 4097, m);
+    const r = try c.await(4097);
+    try testing.expectEqual(@as(?u8, 0), r.status);
+    try testing.expectEqual(5 + "/A|".len + text.len, r.data.items.len);
+}
+
+test "a response on a stream with a high id waits for the stream's window" {
+    const s = try describeServer();
+    s.flow_credit_timeout_ns = 10 * std.time.ns_per_s;
+    var ts = try TestServer.start(s);
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    while (c.peer_initial_window == 65535) try c.step();
+    // The connection has credit, the stream only the default window.
+    try c.windowUpdate(0, 1 << 24);
+    const m = try support.grpcMessage(c.a, "w" ** 200_000);
+    defer c.a.free(m);
+    try c.headers(2001, "/A", &.{}, false);
+    try sendBody(&c, 2001, m);
+    // The server's reader answers a PING while the response is still being
+    // made, so one alone would not show that nothing comes.
+    for (1..11) |i| {
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+        try c.frame(.PING, 0, 0, "12345678");
+        while (c.ping_acks < i) try c.step();
+    }
+    try testing.expect((try c.response(2001)).data.items.len <= 65535);
+    try c.windowUpdate(2001, 1 << 24);
+    const r = try c.await(2001);
+    try testing.expectEqual(@as(?u8, 0), r.status);
+    try testing.expectEqual(5 + "/A|".len + 200_000, r.data.items.len);
+}
+
+test "flow control works on streams with high ids" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    // Read the server's SETTINGS first.
+    while (c.peer_initial_window == 65535) try c.step();
+    const text = try c.a.alloc(u8, 2 * 1024 * 1024);
+    defer c.a.free(text);
+    @memset(text, 'z');
+    const m = try support.grpcMessage(c.a, text);
+    defer c.a.free(m);
+
+    c.auto_credit = false;
+    try c.windowUpdate(0, 1 << 24);
+    try c.headers(4097, "/A", &.{}, false);
+    try sendBody(&c, 4097, m);
+    // The response fills the stream's window and not more.
+    const r = try c.response(4097);
+    while (r.data.items.len < 65535) try c.step();
+    try c.frame(.PING, 0, 0, "12345678");
+    while (c.ping_acks == 0) try c.step();
+    try testing.expectEqual(@as(usize, 65535), (try c.response(4097)).data.items.len);
+    try c.windowUpdate(4097, 1 << 24);
+    const done = try c.await(4097);
+    try testing.expectEqual(@as(?u8, 0), done.status);
+    try testing.expectEqual(5 + "/A|".len + text.len, done.data.items.len);
+}
+
+test "a stream with a high id can be reset while its response waits" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const m = try support.grpcMessage(c.a, "w" ** 200_000);
+    defer c.a.free(m);
+    try c.windowUpdate(0, 1 << 24);
+    while (c.peer_initial_window == 65535) try c.step();
+    try c.headers(2001, "/A", &.{}, false);
+    try sendBody(&c, 2001, m);
+    while ((try c.response(2001)).data.items.len < 65535) try c.step();
+    try c.frame(.RST_STREAM, 0, 2001, &.{ 0, 0, 0, 8 });
+    // The server serves the next call at once.
+    const small = try support.grpcMessage(c.a, "next");
+    defer c.a.free(small);
+    try c.headers(2003, "/A", &.{}, false);
+    try c.data(2003, small, true);
+    try testing.expectEqualStrings("/A|next", (try c.await(2003)).message());
+}
+
+test "a response may be larger than the client's window" {
+    var ts = try TestServer.start(try describeServer());
+    defer ts.deinit();
+    ts.server.flow_credit_timeout_ns = 3 * std.time.ns_per_s;
+    var c = try Client.connect(ts.server.server.socket.address);
+    defer c.deinit();
+    const text = "l" ** (200 * 1024);
+    const m = try support.grpcMessage(c.a, text);
+    defer c.a.free(m);
+    while (c.peer_initial_window == 65535) try c.step();
+    try c.headers(1, "/A", &.{}, false);
+    try sendBody(&c, 1, m);
+    var got: usize = 0;
+    while (true) {
+        const r = try c.response(1);
+        if (r.ended) break;
+        const len = r.data.items.len;
+        if (len > got) try c.windowUpdate(1, @intCast(len - got));
+        got = len;
+        try c.step();
+    }
+    const r = try c.await(1);
+    try testing.expectEqual(@as(?u8, 0), r.status);
+    try testing.expectEqual(5 + "/A|".len + text.len, r.data.items.len);
+}

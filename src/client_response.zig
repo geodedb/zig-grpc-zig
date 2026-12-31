@@ -3,6 +3,7 @@
 //! `GrpcClient` and `ClientMux`.
 
 const std = @import("std");
+const client_flow = @import("client_flow.zig");
 const transport = @import("transport.zig");
 const hpack = @import("hpack_decoder.zig");
 const compression = @import("features/compression.zig");
@@ -189,10 +190,11 @@ pub fn handleConnectionFrame(trans: *transport.Transport, frame: transport.Trans
     switch (std.enums.fromInt(FT, frame.frame_type) orelse return true) {
         .DATA, .HEADERS, .RST_STREAM, .GOAWAY => return false,
         .SETTINGS => if (frame.flags & ACK == 0) {
-            trans.applyPeerSettings(frame.payload);
+            try client_flow.settings(trans, frame.payload);
             try trans.writeFrame(.SETTINGS, ACK, 0, &.{});
         },
-        .WINDOW_UPDATE => trans.processWindowUpdate(frame.stream_id, frame.payload),
+        // The request is complete, so a fault of its stream does no harm.
+        .WINDOW_UPDATE => _ = try client_flow.windowUpdate(trans, frame),
         .PING => {
             if (frame.payload.len != 8) return transport.TransportError.ProtocolError;
             if (frame.flags & ACK == 0) try trans.writeFrame(.PING, ACK, 0, frame.payload);

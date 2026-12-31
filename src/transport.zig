@@ -1,10 +1,14 @@
 const std = @import("std");
+const client_flow = @import("client_flow.zig");
 const connections = @import("connections.zig");
+const SendLimit = @import("send_limit.zig").SendLimit;
 const compat = @import("compat.zig");
 const net = std.Io.net;
 const http2 = struct {
     pub const frame = @import("http2/frame.zig");
 };
+
+const request_body = @import("request_body.zig");
 
 /// HTTP/2 client connection preface (RFC 7540 §3.5).
 pub const HTTP2_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -86,6 +90,7 @@ pub const HTTP2_ERROR_FRAME_SIZE_ERROR: u32 = 0x06;
 pub const HTTP2_ERROR_FLOW_CONTROL_ERROR: u32 = 0x03;
 pub const HTTP2_ERROR_STREAM_CLOSED: u32 = 0x05;
 pub const HTTP2_ERROR_REFUSED_STREAM: u32 = 0x07;
+pub const HTTP2_ERROR_CANCEL: u32 = 0x08;
 pub const HTTP2_ERROR_COMPRESSION_ERROR: u32 = 0x09;
 pub const HTTP2_ERROR_ENHANCE_YOUR_CALM: u32 = 0x0b;
 
@@ -462,16 +467,13 @@ pub const Transport = struct {
     /// the legacy stream.Stream) so flow-control state is reachable from
     /// the Transport's read/write loops without a parallel hash map per
     /// connection. Heap-allocated to keep the Transport struct itself
-    /// small enough for a 512 KiB pthread stack (CC-4). Bounded at
-    /// MAX_TRACKED_STREAMS; stream ids beyond that fall back to the
-    /// connection window only (a safe over-estimate for short-lived
-    /// calls).
+    /// small enough for a 512 KiB pthread stack (CC-4). Indexed by stream
+    /// id up to MAX_TRACKED_STREAMS; `high_streams` holds the state of the
+    /// streams with higher ids.
     stream_send_windows: []i32 = &[_]i32{},
     stream_recv_windows: []i32 = &[_]i32{},
     /// SONNY-1838: per-stream "this stream was reset" flags, by the peer or
-    /// by us, parallel to the window arrays and bounded the same way
-    /// (MAX_TRACKED_STREAMS; ids beyond it are simply not tracked, which is
-    /// safe — the reader still keeps the connection alive). Set under
+    /// by us, parallel to the window arrays. Set under
     /// `flow_mutex` by the connection's reader thread via `markStreamReset`
     /// and read under the same lock inside `reserveSendCredit`, so a handler
     /// parked on that stream's send credit is released with the stream-scoped
@@ -479,6 +481,11 @@ pub const Transport = struct {
     /// instant its stream is reset. HTTP/2 stream ids are monotonic and never
     /// reused on a connection, so a flag once set stays valid for that id.
     stream_reset: []bool = &[_]bool{},
+    /// Flow-control state of the live streams whose id is past the arrays
+    /// above. An entry lives from `trackStream` to `untrackStream`; for a
+    /// request of ours, until both sides have ended the stream. Guarded by
+    /// `flow_mutex`.
+    high_streams: std.AutoHashMapUnmanaged(u31, HighStream) = .empty,
     /// Coordinates blocking writers waiting for additional send-window
     /// credit (peer sent WINDOW_UPDATE) without busy-spinning.
     ///
@@ -500,6 +507,8 @@ pub const Transport = struct {
     /// emits `RST_STREAM (FLOW_CONTROL_ERROR)` for the offending
     /// stream and propagates the error to its caller. A value of `0`
     /// disables the timeout entirely (legacy behaviour: park forever).
+    /// A message sent in portions may wait this long for each, within the
+    /// limit for the whole message (`send_limit.zig`).
     /// Default 30s -- long enough that legitimate large unary calls
     /// and server-streaming responses on a healthy peer complete
     /// without false positives, short enough that a deliberate slow-
@@ -529,9 +538,90 @@ pub const Transport = struct {
     /// one thread.
     read_deadline_ns: ?i128 = null,
 
+    /// Frames of responses that arrived while a request was being sent by the
+    /// thread that also reads (`request_body.zig`). `readFrame` returns them
+    /// first. `pending_next` is the index of the oldest one.
+    pending: std.ArrayList(RawFrame) = .empty,
+    pending_next: usize = 0,
+    pending_bytes: usize = 0,
+    /// A GOAWAY arrived while a request was being sent by that thread. No
+    /// other stream may be opened.
+    goaway_received: bool = false,
+
     /// Most bytes given to the socket at once, so that `write_since_ms` tells
     /// a slow peer from one that has stopped reading.
     pub const WRITE_CHUNK_BYTES = 64 * 1024;
+
+    const HighStream = struct {
+        send: i32,
+        recv: i32 = ADVERTISED_INITIAL_WINDOW_SIZE,
+        reset: bool = false,
+        /// Set for a request of ours: which side has ended the stream. The
+        /// entry goes when both have.
+        ends: ?struct { sent: bool = false, received: bool = false } = null,
+    };
+
+    /// Set up flow control for a stream that is being opened. Pair it with
+    /// `untrackStream`.
+    pub fn trackStream(self: *Transport, stream_id: u31) std.mem.Allocator.Error!void {
+        if (stream_id < self.stream_send_windows.len) return;
+        self.flow_mutex.lockUncancelable(self.io);
+        defer self.flow_mutex.unlock(self.io);
+        try self.high_streams.put(self.allocator, stream_id, .{ .send = self.peer_initial_window_size });
+    }
+
+    /// `trackStream` for a request of ours, whose entry goes by itself.
+    fn trackRequest(self: *Transport, stream_id: u31) std.mem.Allocator.Error!void {
+        try self.trackStream(stream_id);
+        self.flow_mutex.lockUncancelable(self.io);
+        defer self.flow_mutex.unlock(self.io);
+        if (self.high_streams.getPtr(stream_id)) |s| s.ends = .{};
+    }
+
+    fn noteStreamEnd(self: *Transport, stream_id: u31, side: enum { sent, received }) void {
+        if (stream_id < self.stream_send_windows.len) return;
+        self.flow_mutex.lockUncancelable(self.io);
+        defer self.flow_mutex.unlock(self.io);
+        const stream = self.high_streams.getPtr(stream_id) orelse return;
+        if (stream.ends) |*ends| {
+            switch (side) {
+                .sent => ends.sent = true,
+                .received => ends.received = true,
+            }
+            if (ends.sent and ends.received) _ = self.high_streams.remove(stream_id);
+        }
+    }
+
+    /// The stream is finished; nothing is sent on it any more.
+    pub fn untrackStream(self: *Transport, stream_id: u31) void {
+        self.flow_mutex.lockUncancelable(self.io);
+        defer self.flow_mutex.unlock(self.io);
+        _ = self.high_streams.remove(stream_id);
+    }
+
+    /// The stream's window, or null when the stream has none (any more).
+    /// Caller holds `flow_mutex`, also for the two below.
+    fn sendWindowLocked(self: *Transport, stream_id: u31) ?*i32 {
+        if (stream_id == 0) return null;
+        if (stream_id < self.stream_send_windows.len) return &self.stream_send_windows[stream_id];
+        return if (self.high_streams.getPtr(stream_id)) |s| &s.send else null;
+    }
+
+    fn recvWindowLocked(self: *Transport, stream_id: u31) ?*i32 {
+        if (stream_id == 0) return &self.conn_recv_window;
+        if (stream_id < self.stream_recv_windows.len) return &self.stream_recv_windows[stream_id];
+        return if (self.high_streams.getPtr(stream_id)) |s| &s.recv else null;
+    }
+
+    fn resetFlagLocked(self: *Transport, stream_id: u31) ?*bool {
+        if (stream_id == 0) return null;
+        if (stream_id < self.stream_reset.len) return &self.stream_reset[stream_id];
+        return if (self.high_streams.getPtr(stream_id)) |s| &s.reset else null;
+    }
+
+    fn isResetLocked(self: *Transport, stream_id: u31) bool {
+        return if (self.resetFlagLocked(stream_id)) |flag| flag.* else false;
+    }
 
     /// Allocate the per-stream flow-control arrays on the heap. Used by
     /// every init path so the embedded slices are non-empty and indexable.
@@ -683,6 +773,9 @@ pub const Transport = struct {
         if (self.stream_send_windows.len > 0) self.allocator.free(self.stream_send_windows);
         if (self.stream_recv_windows.len > 0) self.allocator.free(self.stream_recv_windows);
         if (self.stream_reset.len > 0) self.allocator.free(self.stream_reset);
+        for (self.pending.items[self.pending_next..]) |frame| self.allocator.free(frame.payload);
+        self.pending.deinit(self.allocator);
+        self.high_streams.deinit(self.allocator);
         self.ioClose();
     }
 
@@ -739,18 +832,19 @@ pub const Transport = struct {
     /// WINDOW_UPDATE is OPTIONAL: grpc-go (and any peer that keeps the
     /// RFC 7540 default 65535-octet connection window) never sends one,
     /// and waiting for it hung every call against a Go server (interop
-    /// go×zig). So once SETTINGS + ACK are in, we only keep reading while
-    /// more bytes arrive within `initial_frames_grace_ms`; otherwise we
-    /// stop and let the application's read loop handle anything later.
+    /// go×zig). So once SETTINGS + ACK are in, we only take what has already
+    /// arrived. Whoever reads during a request takes in the rest. A frame
+    /// that does not belong here is kept for `readFrame`.
     fn consumeInitialServerFrames(self: *Transport) !void {
         var got_ack = false;
         var got_settings = false;
         var got_window_update = false;
         var max_frames: u8 = 16;
         while (max_frames > 0 and !(got_ack and got_settings and got_window_update)) : (max_frames -= 1) {
-            if (got_ack and got_settings and !self.peerBytesPending(initial_frames_grace_ms)) break;
+            if (got_ack and got_settings and !self.peerBytesPending(0)) break;
             const frame = try self.readFrame();
-            defer self.allocator.free(frame.payload);
+            var keep = false;
+            defer if (!keep) self.allocator.free(frame.payload);
             switch (frame.frame_type) {
                 @intFromEnum(http2.frame.FrameType.SETTINGS) => {
                     const is_ack = (frame.flags & 0x1) != 0;
@@ -758,14 +852,14 @@ pub const Transport = struct {
                         got_ack = true;
                     } else {
                         got_settings = true;
-                        self.applyPeerSettings(frame.payload);
+                        try client_flow.settings(self, frame.payload);
                         // ACK the server's SETTINGS.
                         try self.writeFrame(.SETTINGS, 0x1, 0, &.{});
                     }
                 },
                 @intFromEnum(http2.frame.FrameType.WINDOW_UPDATE) => {
                     got_window_update = true;
-                    self.processWindowUpdate(frame.stream_id, frame.payload);
+                    _ = try client_flow.windowUpdate(self, frame);
                 },
                 @intFromEnum(http2.frame.FrameType.PING) => {
                     const is_ack = (frame.flags & 0x1) != 0;
@@ -781,20 +875,18 @@ pub const Transport = struct {
                 else => {
                     // Unexpected frame this early; let the application
                     // handle it on the next read.
+                    try self.keepForReader(frame);
+                    keep = true;
                     break;
                 },
             }
         }
     }
 
-    /// How long the client handshake waits for an optional trailing
-    /// connection WINDOW_UPDATE once SETTINGS + ACK have been exchanged.
-    const initial_frames_grace_ms: i32 = 200;
-
     /// True when the peer has bytes ready to read within `timeout_ms`.
     /// TLS transports buffer internally, so they conservatively report
     /// false (no extra read) rather than risk blocking on the raw socket.
-    fn peerBytesPending(self: *Transport, timeout_ms: i32) bool {
+    pub fn peerBytesPending(self: *Transport, timeout_ms: i32) bool {
         if (self.tls_io != null) return false;
         if (@import("builtin").os.tag == .windows) {
             // Zig 0.16 does not expose WSAPoll; mirror winsock2.h's ABI.
@@ -836,7 +928,7 @@ pub const Transport = struct {
         }
     }
 
-    fn awaitReadable(self: *Transport, deadline: i128) error{DeadlineExceeded}!void {
+    pub fn awaitReadable(self: *Transport, deadline: i128) error{DeadlineExceeded}!void {
         if (self.tls_io != null) return;
         while (true) {
             const left_ns = deadline - compat.nanoTimestamp();
@@ -946,6 +1038,7 @@ pub const Transport = struct {
         t.stream_send_windows = &[_]i32{};
         t.stream_recv_windows = &[_]i32{};
         t.stream_reset = &[_]bool{};
+        t.high_streams = .empty;
         t.peer_gone = false;
     }
 
@@ -1115,9 +1208,8 @@ pub const Transport = struct {
         if (stream_id == 0) {
             applyWindowUpdate(&self.conn_send_window, increment) catch return;
         } else {
-            const idx: usize = @intCast(stream_id);
-            if (idx >= self.stream_send_windows.len) return;
-            applyWindowUpdate(&self.stream_send_windows[idx], increment) catch return;
+            const window = self.sendWindowLocked(stream_id) orelse return;
+            applyWindowUpdate(window, increment) catch return;
         }
         // Wake any writers blocked on send credit.
         self.wakeFlowWaiters();
@@ -1140,9 +1232,8 @@ pub const Transport = struct {
         if (stream_id == 0) {
             try applyWindowUpdate(&self.conn_send_window, increment);
         } else {
-            const idx: usize = @intCast(stream_id);
-            if (idx >= self.stream_send_windows.len) return;
-            try applyWindowUpdate(&self.stream_send_windows[idx], increment);
+            const window = self.sendWindowLocked(stream_id) orelse return;
+            try applyWindowUpdate(window, increment);
         }
         self.wakeFlowWaiters();
     }
@@ -1151,32 +1242,27 @@ pub const Transport = struct {
     /// stream's window) by emitting WINDOW_UPDATE frame(s) when below
     /// threshold. Used after we consume an inbound DATA frame.
     pub fn maybeRefillRecvWindow(self: *Transport, stream_id: u31, consumed: u32) void {
-        // Always shrink first, even if we don't end up emitting credit
-        // (so the cumulative consumed == cumulative credit eventually).
-        self.conn_recv_window -|= @intCast(consumed);
-        if (shouldEmitWindowUpdate(self.conn_recv_window, ADVERTISED_INITIAL_WINDOW_SIZE)) {
-            const credit: u32 = @intCast(@as(i64, ADVERTISED_INITIAL_WINDOW_SIZE) - @as(i64, self.conn_recv_window));
-            if (credit > 0) {
-                const bytes = buildWindowUpdateFrame(self.allocator, 0, credit) catch return;
-                defer self.allocator.free(bytes);
-                self.ioWrite(bytes) catch return;
-                self.conn_recv_window = ADVERTISED_INITIAL_WINDOW_SIZE;
-            }
-        }
+        self.grantRecvCredit(0, consumed);
+        if (stream_id != 0) self.grantRecvCredit(stream_id, consumed);
+    }
 
-        if (stream_id == 0) return;
-        const idx: usize = @intCast(stream_id);
-        if (idx >= self.stream_recv_windows.len) return;
-        self.stream_recv_windows[idx] -|= @intCast(consumed);
-        if (shouldEmitWindowUpdate(self.stream_recv_windows[idx], ADVERTISED_INITIAL_WINDOW_SIZE)) {
-            const credit: u32 = @intCast(@as(i64, ADVERTISED_INITIAL_WINDOW_SIZE) - @as(i64, self.stream_recv_windows[idx]));
-            if (credit > 0) {
-                const bytes = buildWindowUpdateFrame(self.allocator, stream_id, credit) catch return;
-                defer self.allocator.free(bytes);
-                self.ioWrite(bytes) catch return;
-                self.stream_recv_windows[idx] = ADVERTISED_INITIAL_WINDOW_SIZE;
-            }
-        }
+    /// Take `consumed` off the receive window and restore the window with a
+    /// WINDOW_UPDATE once it is low.
+    fn grantRecvCredit(self: *Transport, stream_id: u31, consumed: u32) void {
+        const credit: u32 = blk: {
+            self.flow_mutex.lockUncancelable(self.io);
+            defer self.flow_mutex.unlock(self.io);
+            const window = self.recvWindowLocked(stream_id) orelse return;
+            window.* -|= @intCast(consumed);
+            if (!shouldEmitWindowUpdate(window.*, ADVERTISED_INITIAL_WINDOW_SIZE)) return;
+            const missing = @as(i64, ADVERTISED_INITIAL_WINDOW_SIZE) - @as(i64, window.*);
+            window.* = ADVERTISED_INITIAL_WINDOW_SIZE;
+            break :blk @intCast(missing);
+        };
+        var payload: [4]u8 = undefined;
+        std.mem.writeInt(u32, &payload, credit, .big);
+        // A failed write means the connection is gone; the next read says so.
+        self.writeFrame(.WINDOW_UPDATE, 0, stream_id, &payload) catch {};
     }
 
     /// Wake every writer thread blocked in `reserveSendCredit`. Called
@@ -1219,17 +1305,11 @@ pub const Transport = struct {
     /// GOAWAY / connection loss it does NOT set `peer_gone`, so the connection
     /// and every other stream on it stay alive (HTTP/2 §5.4.2). Set under
     /// `flow_mutex`, the same lock `reserveSendCredit` re-reads on entry and
-    /// after every wake, closing the lost-wakeup race. Streams beyond
-    /// MAX_TRACKED_STREAMS aren't flagged; the reader still keeps reading, so
-    /// the connection survives and such a stream's handler falls back to the
-    /// credit timeout — never a connection teardown.
+    /// after every wake, closing the lost-wakeup race.
     pub fn markStreamReset(self: *Transport, stream_id: u31) void {
         self.flow_mutex.lockUncancelable(self.io);
         defer self.flow_mutex.unlock(self.io);
-        if (stream_id != 0) {
-            const i: usize = @intCast(stream_id);
-            if (i < self.stream_reset.len) self.stream_reset[i] = true;
-        }
+        if (self.resetFlagLocked(stream_id)) |flag| flag.* = true;
         self.wakeFlowWaiters();
     }
 
@@ -1240,10 +1320,7 @@ pub const Transport = struct {
     pub fn isStreamReset(self: *Transport, stream_id: u31) bool {
         self.flow_mutex.lockUncancelable(self.io);
         defer self.flow_mutex.unlock(self.io);
-        if (stream_id == 0) return false;
-        const i: usize = @intCast(stream_id);
-        if (i >= self.stream_reset.len) return false;
-        return self.stream_reset[i];
+        return self.isResetLocked(stream_id);
     }
 
     /// SONNY-1568c: synchronized read of `peer_gone`, for write paths that
@@ -1278,24 +1355,21 @@ pub const Transport = struct {
     /// `MAX_CONNS` writer threads forever. When `flow_credit_timeout_ns`
     /// is `0` the wait is unbounded (legacy behaviour).
     pub fn reserveSendCredit(self: *Transport, stream_id: u31, n: u32) error{ FlowControlTimeout, PeerGone, StreamReset }!void {
-        if (n == 0) return;
+        return self.reserveSendCreditWithin(stream_id, n, self.flow_credit_timeout_ns);
+    }
 
-        const idx: ?usize = blk: {
-            if (stream_id == 0) break :blk null;
-            const i: usize = @intCast(stream_id);
-            if (i >= self.stream_send_windows.len) break :blk null;
-            break :blk i;
-        };
+    /// `reserveSendCredit` with another limit for the wait; 0: none.
+    fn reserveSendCreditWithin(self: *Transport, stream_id: u31, n: u32, timeout_ns: u64) error{ FlowControlTimeout, PeerGone, StreamReset }!void {
+        if (n == 0) return;
 
         // Compute the deadline once, before entering the loop, so
         // spurious wake-ups + partial-credit advances cannot extend
-        // the cumulative wait past `flow_credit_timeout_ns`.
+        // the cumulative wait past `timeout_ns`.
         const deadline: ?std.Io.Clock.Timestamp = blk: {
-            const ns = self.flow_credit_timeout_ns;
-            if (ns == 0) break :blk null;
+            if (timeout_ns == 0) break :blk null;
             const dur = std.Io.Clock.Duration{
                 .clock = .awake,
-                .raw = std.Io.Duration.fromNanoseconds(@as(i96, @intCast(ns))),
+                .raw = std.Io.Duration.fromNanoseconds(@as(i96, @intCast(timeout_ns))),
             };
             break :blk std.Io.Clock.Timestamp.fromNow(self.io, dur);
         };
@@ -1315,18 +1389,9 @@ pub const Transport = struct {
             // sibling stream stay alive. Checked under `flow_mutex` here (and
             // after every wake), same protocol as `peer_gone`, so a writer
             // that parks after the reader flags the stream still observes it.
-            if (idx) |i| {
-                if (i < self.stream_reset.len and self.stream_reset[i]) return error.StreamReset;
-            }
+            if (self.isResetLocked(stream_id)) return error.StreamReset;
 
-            const conn_avail = self.conn_send_window;
-            const stream_avail: i32 = if (idx) |i| self.stream_send_windows[i] else std.math.maxInt(i32);
-            const avail = @min(conn_avail, stream_avail);
-            if (avail >= @as(i32, @intCast(n))) {
-                self.conn_send_window -= @as(i32, @intCast(n));
-                if (idx) |i| self.stream_send_windows[i] -= @as(i32, @intCast(n));
-                return;
-            }
+            if (self.takeSendCreditLocked(stream_id, n, n) > 0) return;
 
             // Past the deadline? `std.Io.futexWaitTimeout` does NOT
             // return `error.Timeout` -- it surfaces a deadline
@@ -1372,12 +1437,37 @@ pub const Transport = struct {
         }
     }
 
+    /// Take up to `max` octets off both send windows; 0 when they have less
+    /// than `min`. Caller holds `flow_mutex`.
+    fn takeSendCreditLocked(self: *Transport, stream_id: u31, min: u32, max: u32) u32 {
+        const window = self.sendWindowLocked(stream_id);
+        const avail = @min(self.conn_send_window, if (window) |w| w.* else std.math.maxInt(i32));
+        if (avail < @as(i64, min) or avail <= 0) return 0;
+        const grant = @min(max, @as(u32, @intCast(avail)));
+        self.conn_send_window -= @intCast(grant);
+        if (window) |w| w.* -= @intCast(grant);
+        return grant;
+    }
+
     /// Wrapper around `reserveSendCredit` that, on timeout, emits an
     /// HTTP/2 `RST_STREAM` frame with `FLOW_CONTROL_ERROR` (0x03) for
     /// the offending stream and propagates the error. Used by every
     /// outbound DATA write path. Closes GAP-FU-002.
-    fn reserveSendCreditOrRst(self: *Transport, stream_id: u31, n: u32) error{ FlowControlTimeout, PeerGone, StreamReset }!void {
-        self.reserveSendCredit(stream_id, n) catch |err| switch (err) {
+    pub fn reserveSendCreditOrRst(self: *Transport, stream_id: u31, n: u32) error{ FlowControlTimeout, PeerGone, StreamReset }!void {
+        return self.reserveOrRst(stream_id, n, self.flow_credit_timeout_ns);
+    }
+
+    /// Wait for credit to send some of a message, and take as much as there
+    /// is, at most `wanted`. The stream is reset once `limit` is reached.
+    pub fn reservePortionOrRst(self: *Transport, stream_id: u31, wanted: u32, limit: SendLimit) error{ FlowControlTimeout, PeerGone, StreamReset }!u32 {
+        const wait_ns = limit.next(self.io);
+        if (wait_ns == 0) return self.giveUpWaitingForCredit(stream_id);
+        try self.reserveOrRst(stream_id, 1, wait_ns orelse 0);
+        return 1 + self.tryReserveSendCredit(stream_id, wanted - 1);
+    }
+
+    fn reserveOrRst(self: *Transport, stream_id: u31, n: u32, timeout_ns: u64) error{ FlowControlTimeout, PeerGone, StreamReset }!void {
+        self.reserveSendCreditWithin(stream_id, n, timeout_ns) catch |err| switch (err) {
             // SONNY-1568: the peer is gone, so there is nobody to receive
             // an RST_STREAM (and the write would only fail on a dead
             // socket). Propagate so the handler unwinds immediately.
@@ -1387,15 +1477,18 @@ pub const Transport = struct {
             // the handler unwinds and the dispatch loop moves to the next RPC
             // without touching the (healthy) connection.
             error.StreamReset => return err,
-            error.FlowControlTimeout => {
-                std.log.warn(
-                    "flow-control credit timeout on stream {d}; sending RST_STREAM(FLOW_CONTROL_ERROR)",
-                    .{stream_id},
-                );
-                self.writeRstStream(stream_id, HTTP2_ERROR_FLOW_CONTROL_ERROR);
-                return err;
-            },
+            error.FlowControlTimeout => return self.giveUpWaitingForCredit(stream_id),
         };
+    }
+
+    /// Reset a stream that got no send credit in time.
+    pub fn giveUpWaitingForCredit(self: *Transport, stream_id: u31) error{FlowControlTimeout} {
+        std.log.warn(
+            "flow-control credit timeout on stream {d}; sending RST_STREAM(FLOW_CONTROL_ERROR)",
+            .{stream_id},
+        );
+        self.resetStream(stream_id, HTTP2_ERROR_FLOW_CONTROL_ERROR);
+        return error.FlowControlTimeout;
     }
 
     /// Best-effort RST_STREAM emit. The 4-byte payload is the HTTP/2
@@ -1482,6 +1575,8 @@ pub const Transport = struct {
                         for (self.stream_send_windows) |*sw| {
                             applyInitialWindowSizeDelta(sw, old_initial, new_initial);
                         }
+                        var high = self.high_streams.valueIterator();
+                        while (high.next()) |s| applyInitialWindowSizeDelta(&s.send, old_initial, new_initial);
                         self.peer_initial_window_size = new_initial;
                         self.wakeFlowWaiters();
                     }
@@ -1526,18 +1621,48 @@ pub const Transport = struct {
             for (self.stream_send_windows) |sw| {
                 if (@as(i64, sw) + delta > std.math.maxInt(i32)) return error.FlowControlError;
             }
+            var high = self.high_streams.valueIterator();
+            while (high.next()) |s| {
+                if (@as(i64, s.send) + delta > std.math.maxInt(i32)) return error.FlowControlError;
+            }
         }
         self.applyPeerSettings(payload);
     }
 
-    /// Read a single HTTP/2 frame header and payload. Public so a
-    /// multiplexing reader (`ClientMux`) can drive its own dispatch loop.
+    /// The next HTTP/2 frame: one that was kept by `keepForReader`, or else
+    /// one from the peer. Public so a multiplexing reader (`ClientMux`) can
+    /// drive its own dispatch loop.
+    pub fn readFrame(self: *Transport) !RawFrame {
+        if (self.pending_next == self.pending.items.len) return self.readFrameFromPeer();
+        const frame = self.pending.items[self.pending_next];
+        self.pending_next += 1;
+        self.pending_bytes -= pendingCost(frame);
+        if (self.pending_next == self.pending.items.len) {
+            self.pending.clearRetainingCapacity();
+            self.pending_next = 0;
+        }
+        return frame;
+    }
+
+    /// Keep `frame`, with its payload, for the next `readFrame`. The peer
+    /// must not fill the memory with more than one message may have.
+    pub fn keepForReader(self: *Transport, frame: RawFrame) !void {
+        if (self.pending_bytes + pendingCost(frame) > self.max_recv_message_bytes) return TransportError.MessageTooLarge;
+        try self.pending.append(self.allocator, frame);
+        self.pending_bytes += pendingCost(frame);
+    }
+
+    fn pendingCost(frame: RawFrame) usize {
+        return frame.payload.len + @sizeOf(RawFrame);
+    }
+
+    /// Read a single HTTP/2 frame header and payload from the connection.
     ///
     /// I3 — closes the SETTINGS_MAX_FRAME_SIZE enforcement gap: we now
     /// reject frames whose declared length exceeds `max_frame_size` BEFORE
     /// allocating the payload buffer, and emit a GOAWAY with
     /// FRAME_SIZE_ERROR (0x06) so the peer learns why we are closing.
-    pub fn readFrame(self: *Transport) !RawFrame {
+    pub fn readFrameFromPeer(self: *Transport) !RawFrame {
         var header: [9]u8 = undefined;
         try self.readExact(&header);
 
@@ -1565,6 +1690,10 @@ pub const Transport = struct {
         if (length > 0) {
             try self.readExact(payload);
         }
+
+        const may_end = frame_type == @intFromEnum(http2.frame.FrameType.DATA) or frame_type == @intFromEnum(http2.frame.FrameType.HEADERS);
+        if (frame_type == @intFromEnum(http2.frame.FrameType.RST_STREAM) or (may_end and flags & http2.frame.FrameFlags.END_STREAM != 0))
+            self.noteStreamEnd(stream_id, .received);
 
         return .{ .frame_type = frame_type, .flags = flags, .stream_id = stream_id, .payload = payload };
     }
@@ -1604,6 +1733,81 @@ pub const Transport = struct {
             try self.ioWriteLocked(payload);
         }
     }
+
+    /// Reset a stream that this side may still be sending on: nothing of it
+    /// follows the RST_STREAM (RFC 7540 §5.1).
+    pub fn resetStream(self: *Transport, stream_id: u31, error_code: u32) void {
+        // In this order, because a sender looks at the flag under
+        // `write_mutex`: it writes either before the RST_STREAM or not at all.
+        self.markStreamReset(stream_id);
+        self.writeRstStream(stream_id, error_code);
+    }
+
+    /// Give back credit for DATA that was not sent.
+    fn returnSendCredit(self: *Transport, stream_id: u31, n: u32) void {
+        self.flow_mutex.lockUncancelable(self.io);
+        defer self.flow_mutex.unlock(self.io);
+        self.conn_send_window +|= @intCast(n);
+        if (self.sendWindowLocked(stream_id)) |window| window.* +|= @intCast(n);
+        self.wakeFlowWaiters();
+    }
+
+    /// Write DATA for which credit was reserved, unless its stream was reset
+    /// meanwhile. The credit then goes back.
+    pub fn writeReserved(self: *Transport, flags: u8, stream_id: u31, bytes: []const u8) !void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.isStreamReset(stream_id)) {
+            self.returnSendCredit(stream_id, @intCast(bytes.len));
+            return error.StreamReset;
+        }
+        try self.writeFrameLocked(.DATA, flags, stream_id, bytes);
+    }
+
+    /// Write HEADERS of a response unless its stream was reset.
+    fn writeResponseHeaders(self: *Transport, flags: u8, stream_id: u31, block: []const u8) !void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.isStreamReset(stream_id)) return error.StreamReset;
+        try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_HEADERS | flags, stream_id, block);
+    }
+
+    /// Send one gRPC response message as DATA, in portions of the send credit
+    /// there is, so that a message may be larger than the client's window.
+    /// `SendLimit` says how long that may take. `headers` go out together
+    /// with the first portion. The response's header blocks are single
+    /// frames, so other streams may get their turn between any two frames.
+    fn writeMessageData(self: *Transport, stream_id: u31, headers: ?[]const u8, message: []const u8) !void {
+        const grpc_frame = try self.allocator.alloc(u8, 5 + message.len);
+        defer self.allocator.free(grpc_frame);
+        encodeGrpcPrefix(grpc_frame[0..5], @intCast(message.len));
+        @memcpy(grpc_frame[5..], message);
+
+        const limit: SendLimit = .start(self.io, self.flow_credit_timeout_ns, grpc_frame.len);
+        var rest: []const u8 = grpc_frame;
+        while (rest.len > 0) {
+            // Reserve credit BEFORE acquiring write_mutex so we never wait
+            // for the peer's WINDOW_UPDATE while holding it. On a timeout
+            // this has already emitted RST_STREAM(FLOW_CONTROL_ERROR).
+            const n = try self.reservePortionOrRst(stream_id, @intCast(@min(rest.len, MAX_PORTION_BYTES)), limit);
+
+            self.write_mutex.lockUncancelable(self.io);
+            defer self.write_mutex.unlock(self.io);
+            if (self.isStreamReset(stream_id)) {
+                self.returnSendCredit(stream_id, n);
+                return error.StreamReset;
+            }
+            if (headers) |h| {
+                if (rest.len == grpc_frame.len)
+                    try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_HEADERS, stream_id, h);
+            }
+            try self.writeDataFragmentedLocked(stream_id, 0, rest[0..n]);
+            rest = rest[n..];
+        }
+    }
+
+    /// Other writers get their turn after this many bytes of a message.
+    const MAX_PORTION_BYTES = 1024 * 1024;
 
     /// Write a DATA frame, fragmenting across multiple HTTP/2 DATA frames
     /// when `payload` exceeds `max_frame_size`. The caller-supplied
@@ -1676,13 +1880,14 @@ pub const Transport = struct {
         defer self.allocator.free(body);
         try self.writeFrame(.SETTINGS, 0, 0, body);
 
-        // Send SETTINGS ACK for client's settings
-        try self.writeFrame(.SETTINGS, 0x1, 0, &.{});
-
         // Immediately credit our connection-level recv window from the
         // RFC default (65535) up to ADVERTISED_INITIAL_WINDOW_SIZE — see
-        // setupHttp2Client comment.
+        // setupHttp2Client comment. Before the ACK, because a client is
+        // connected once it has that.
         try self.bumpConnectionRecvWindow();
+
+        // Send SETTINGS ACK for client's settings
+        try self.writeFrame(.SETTINGS, 0x1, 0, &.{});
     }
 
     /// Emit a WINDOW_UPDATE on stream 0 to credit our connection-level
@@ -1920,6 +2125,12 @@ pub const Transport = struct {
                 },
                 @intFromEnum(http2.frame.FrameType.RST_STREAM) => {
                     self.allocator.free(payload);
+                    // An earlier stream that the peer refused.
+                    if (expected_sid != null and frame.stream_id != expected_sid.?) {
+                        skipped += 1;
+                        if (skipped > MAX_SKIPPED_FRAMES) return TransportError.ProtocolError;
+                        continue;
+                    }
                     return TransportError.ConnectionClosed;
                 },
                 @intFromEnum(http2.frame.FrameType.GOAWAY) => {
@@ -2151,9 +2362,17 @@ pub const Transport = struct {
                     }
                     continue;
                 },
-                @intFromEnum(http2.frame.FrameType.RST_STREAM),
-                @intFromEnum(http2.frame.FrameType.GOAWAY),
-                => {
+                @intFromEnum(http2.frame.FrameType.RST_STREAM) => {
+                    self.allocator.free(payload);
+                    // An earlier stream that the peer refused.
+                    if (expected_sid != null and frame.stream_id != expected_sid.?) {
+                        skipped += 1;
+                        if (skipped > MAX_SKIPPED_FRAMES) return TransportError.ProtocolError;
+                        continue;
+                    }
+                    return TransportError.ConnectionClosed;
+                },
+                @intFromEnum(http2.frame.FrameType.GOAWAY) => {
                     self.allocator.free(payload);
                     return TransportError.ConnectionClosed;
                 },
@@ -2546,27 +2765,8 @@ pub const Transport = struct {
     /// Write a single gRPC response message in a server stream.
     /// Sends HEADERS (if first message) + DATA, but no TRAILERS — the stream stays open.
     pub fn writeStreamMessage(self: *Transport, message: []const u8, is_first: bool) !void {
-        const sid = self.last_stream_id;
-
-        const grpc_frame = try self.allocator.alloc(u8, 5 + message.len);
-        defer self.allocator.free(grpc_frame);
-        encodeGrpcPrefix(grpc_frame[0..5], @intCast(message.len));
-        @memcpy(grpc_frame[5..], message);
-
-        // Reserve send-window credit BEFORE acquiring write_mutex so we
-        // never block (waiting for peer WINDOW_UPDATE) while holding it.
-        // On `error.FlowControlTimeout` the wrapper has already emitted
-        // RST_STREAM(FLOW_CONTROL_ERROR); propagate so the caller drops
-        // the stream.
-        try self.reserveSendCreditOrRst(sid, @intCast(grpc_frame.len));
-
-        self.write_mutex.lockUncancelable(self.io);
-        defer self.write_mutex.unlock(self.io);
-
-        if (is_first) {
-            try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_HEADERS, sid, &RESPONSE_HEADERS_BYTES);
-        }
-        try self.writeDataFragmentedLocked(sid, 0, grpc_frame);
+        const headers: ?[]const u8 = if (is_first) &RESPONSE_HEADERS_BYTES else null;
+        try self.writeMessageData(self.last_stream_id, headers, message);
     }
 
     /// End a gRPC server stream by sending TRAILERS with grpc-status: 0.
@@ -2584,6 +2784,7 @@ pub const Transport = struct {
     fn writeEnd(self: *Transport, stream_id: u31, trailers: []const u8, whole: []const u8) !void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
+        if (self.isStreamReset(stream_id)) return error.StreamReset;
         const block = if (self.answering_sid == stream_id) trailers else whole;
         const answering = self.answering_sid;
         try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_STREAM | http2.frame.FrameFlags.END_HEADERS, stream_id, block);
@@ -2697,17 +2898,8 @@ pub const Transport = struct {
         self.flow_mutex.lockUncancelable(self.io);
         defer self.flow_mutex.unlock(self.io);
         if (self.peer_gone) return 0;
-        const idx: ?usize = if (stream_id != 0 and @as(usize, stream_id) < self.stream_send_windows.len) @as(usize, stream_id) else null;
-        if (idx) |i| {
-            if (i < self.stream_reset.len and self.stream_reset[i]) return 0;
-        }
-        const stream_avail: i32 = if (idx) |i| self.stream_send_windows[i] else std.math.maxInt(i32);
-        const avail = @min(self.conn_send_window, stream_avail);
-        if (avail <= 0) return 0;
-        const grant: u32 = @min(n, @as(u32, @intCast(avail)));
-        self.conn_send_window -= @as(i32, @intCast(grant));
-        if (idx) |i| self.stream_send_windows[i] -= @as(i32, @intCast(grant));
-        return grant;
+        if (self.isResetLocked(stream_id)) return 0;
+        return self.takeSendCreditLocked(stream_id, 1, n);
     }
 
     /// Write a gRPC response message.
@@ -2717,27 +2909,11 @@ pub const Transport = struct {
         return self.writeMessageOnStream(self.last_stream_id, message);
     }
 
-    /// Write a gRPC message on a specific HTTP/2 stream id. Holds the
-    /// `write_mutex` for the entire HEADERS+DATA+TRAILERS sequence so
-    /// concurrent writers (multiple in-flight client calls) can't
-    /// interleave their frames on the wire.
+    /// Write a complete gRPC response (HEADERS, DATA, TRAILERS) on a specific
+    /// HTTP/2 stream id. Frames of other streams may come in between.
     pub fn writeMessageOnStream(self: *Transport, stream_id: u31, message: []const u8) !void {
-        const grpc_frame = try self.allocator.alloc(u8, 5 + message.len);
-        defer self.allocator.free(grpc_frame);
-        encodeGrpcPrefix(grpc_frame[0..5], @intCast(message.len));
-        @memcpy(grpc_frame[5..], message);
-
-        // Reserve send-window credit BEFORE acquiring write_mutex.
-        // The wrapper emits RST_STREAM(FLOW_CONTROL_ERROR) on timeout.
-        try self.reserveSendCreditOrRst(stream_id, @intCast(grpc_frame.len));
-
-        self.write_mutex.lockUncancelable(self.io);
-        defer self.write_mutex.unlock(self.io);
-
-        try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_HEADERS, stream_id, &RESPONSE_HEADERS_BYTES);
-        try self.writeDataFragmentedLocked(stream_id, 0, grpc_frame);
-
-        try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_STREAM | http2.frame.FrameFlags.END_HEADERS, stream_id, &OK_TRAILERS_BYTES);
+        try self.writeMessageData(stream_id, &RESPONSE_HEADERS_BYTES, message);
+        try self.writeResponseHeaders(http2.frame.FrameFlags.END_STREAM, stream_id, &OK_TRAILERS_BYTES);
     }
 
     /// Write a CLIENT request: HEADERS (request-shaped) + DATA with
@@ -2766,9 +2942,10 @@ pub const Transport = struct {
 
     /// Write a CLIENT request on the given stream id. Emits request-shaped
     /// HPACK HEADERS (`:method POST`, `:scheme http`, `:path`, `:authority`,
-    /// `content-type`, `te trailers`) followed by a single gRPC-framed DATA
-    /// frame with END_STREAM. Holds `write_mutex` for the whole sequence so
-    /// HEADERS+DATA cannot interleave with another writer.
+    /// `content-type`, `te trailers`) followed by the gRPC-framed message in
+    /// DATA frames, as the peer's windows allow. Frames of other streams may
+    /// come between them. Another thread has to read from the connection if
+    /// the message is larger than the windows.
     pub fn writeRequestOnStream(self: *Transport, stream_id: u31, message: []const u8, method_path: []const u8) !void {
         return self.writeRequestOnStreamWithMetadata(stream_id, message, method_path, null);
     }
@@ -2782,27 +2959,67 @@ pub const Transport = struct {
         method_path: []const u8,
         metadata: ?*const std.StringHashMapUnmanaged([]const u8),
     ) !void {
-        const headers_bytes = try writeRequestHeadersWithMetadata(
-            self.allocator,
-            method_path,
-            self.authority,
-            metadata,
-        );
-        defer self.allocator.free(headers_bytes);
+        return self.writeRequestWithOptions(stream_id, message, method_path, .{ .metadata = metadata });
+    }
 
-        const grpc_frame = try self.allocator.alloc(u8, 5 + message.len);
-        defer self.allocator.free(grpc_frame);
-        encodeGrpcPrefix(grpc_frame[0..5], @intCast(message.len));
-        @memcpy(grpc_frame[5..], message);
+    pub const RequestOptions = struct {
+        /// Sent as headers after those of gRPC.
+        metadata: ?*const std.StringHashMapUnmanaged([]const u8) = null,
+        /// Mark the message as compressed. The caller has compressed it and
+        /// names the format in the metadata as `grpc-encoding`.
+        compressed: bool = false,
+        /// Who reads from the connection while the request is being sent.
+        reader: request_body.Reader = .other_thread,
+    };
 
-        // Reserve send-window credit BEFORE acquiring write_mutex.
-        // The wrapper emits RST_STREAM(FLOW_CONTROL_ERROR) on timeout.
-        try self.reserveSendCreditOrRst(stream_id, @intCast(grpc_frame.len));
+    /// Write a CLIENT request. With `.reader = .caller`, frames of responses
+    /// that arrive meanwhile are kept for `readFrame`, and a peer that ends
+    /// the stream early ends the sending without an error.
+    pub fn writeRequestWithOptions(
+        self: *Transport,
+        stream_id: u31,
+        message: []const u8,
+        method_path: []const u8,
+        options: RequestOptions,
+    ) !void {
+        const request = try self.prepareRequest(message, method_path, options);
+        defer request.deinit(self.allocator);
+        try self.openRequest(stream_id, request);
+        try self.finishRequest(stream_id, request, options.reader);
+    }
 
-        self.write_mutex.lockUncancelable(self.io);
-        defer self.write_mutex.unlock(self.io);
+    /// The octets of a request, made before its stream is opened.
+    pub const PreparedRequest = struct {
+        headers: []u8,
+        body: []u8,
 
-        try self.writeFrameLocked(.HEADERS, http2.frame.FrameFlags.END_HEADERS, stream_id, headers_bytes);
-        try self.writeDataFragmentedLocked(stream_id, http2.frame.FrameFlags.END_STREAM, grpc_frame);
+        pub fn deinit(self: PreparedRequest, allocator: std.mem.Allocator) void {
+            allocator.free(self.headers);
+            allocator.free(self.body);
+        }
+    };
+
+    pub fn prepareRequest(self: *Transport, message: []const u8, method_path: []const u8, options: RequestOptions) !PreparedRequest {
+        const headers = try writeRequestHeadersWithMetadata(self.allocator, method_path, self.authority, options.metadata);
+        errdefer self.allocator.free(headers);
+        const body = try self.allocator.alloc(u8, 5 + message.len);
+        encodeGrpcPrefix(body[0..5], @intCast(message.len));
+        body[0] = @intFromBool(options.compressed);
+        @memcpy(body[5..], message);
+        return .{ .headers = headers, .body = body };
+    }
+
+    /// Send the HEADERS. Streams have to be opened in the order of their ids.
+    pub fn openRequest(self: *Transport, stream_id: u31, request: PreparedRequest) !void {
+        try self.trackRequest(stream_id);
+        errdefer self.untrackStream(stream_id);
+        try self.writeFrame(.HEADERS, http2.frame.FrameFlags.END_HEADERS, stream_id, request.headers);
+    }
+
+    /// Send the DATA after `openRequest`.
+    pub fn finishRequest(self: *Transport, stream_id: u31, request: PreparedRequest, reader: request_body.Reader) !void {
+        errdefer self.untrackStream(stream_id);
+        try request_body.send(self, stream_id, request.body, reader);
+        self.noteStreamEnd(stream_id, .sent);
     }
 };

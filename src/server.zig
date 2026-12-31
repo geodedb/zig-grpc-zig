@@ -2,6 +2,7 @@ const std = @import("std");
 const proto = @import("proto/service.zig");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
+const message_encoding = @import("message_encoding.zig");
 const auth = @import("features/auth.zig");
 const streaming = @import("features/streaming.zig");
 const health = @import("features/health.zig");
@@ -709,14 +710,9 @@ pub const GrpcServer = struct {
         }
 
         while (queue.pop()) |request| {
-            const message = request.message();
             // After the release.
             defer reader_ctx.wakeIfDrained();
-            defer reader_ctx.release(request.buffer);
-
-            const compression_alg = compression.Compression.Algorithm.none;
-            const decompressed = try self.compression.decompress(message, compression_alg);
-            defer self.allocator.free(decompressed);
+            defer reader_ctx.release(request);
 
             // Route to handler by matching the request `:path` against the
             // registered handler's `name`. Closes GAP-0003 (#4): the legacy
@@ -776,14 +772,26 @@ pub const GrpcServer = struct {
                 }
             }
             if (matched) |handler| {
-                handler.handler_fn(decompressed, method, &trans, self.allocator) catch |err| {
+                const message = request.unpack(self.allocator, trans.max_recv_message_bytes) catch |err| {
+                    const refusal = message_encoding.refusal(err);
+                    std.log.warn("cannot unpack the request on stream {d}: {}", .{ stream_id, err });
+                    trans.endStreamWithStatus(stream_id, refusal.status, refusal.message) catch |trailer_err| {
+                        std.log.err("Failed to emit error trailer: {}", .{trailer_err});
+                    };
+                    observability.endServerSpan(__obs_span, refusal.status);
+                    continue;
+                };
+                defer self.allocator.free(message);
+                handler.handler_fn(message, method, &trans, self.allocator) catch |err| {
                     // SONNY-1838: the peer RST this stream mid-RPC, so the
                     // handler unwound stream-scoped. The stream is gone — do
                     // NOT emit a trailer (there is nothing to carry it and the
                     // write would only fail) — just record CANCELLED and move
                     // on to the next queued RPC. The connection is healthy.
-                    if (err == error.StreamReset) {
-                        std.log.info("stream {d} reset by peer mid-RPC; abandoning it", .{stream_id});
+                    // The same when we reset it, for want of credit, or when
+                    // the whole connection has ended.
+                    if (err == error.PeerGone or trans.isStreamReset(stream_id)) {
+                        std.log.info("stream {d} ended mid-RPC ({}); abandoning it", .{ stream_id, err });
                         observability.endServerSpan(__obs_span, 1); // gRPC CANCELLED
                         continue;
                     }
@@ -870,10 +878,13 @@ const PendingRequest = struct {
     /// Whoever takes the request off the queue gives it back with
     /// `ConnReader.release`.
     buffer: []u8,
+    /// What `grpc-encoding` says.
+    encoding: message_encoding.Encoding = .identity,
 
-    /// The gRPC message without its prefix.
-    fn message(self: *const PendingRequest) []const u8 {
-        return self.buffer[5..];
+    /// The message as the client had it, at most `max_len` octets. The
+    /// caller owns it.
+    fn unpack(self: *const PendingRequest, allocator: std.mem.Allocator, max_len: usize) message_encoding.UnpackError![]u8 {
+        return message_encoding.unpack(allocator, self.buffer[5..], self.buffer[0] == 1, self.encoding, max_len);
     }
 
     fn method(self: *const PendingRequest) []const u8 {
@@ -986,11 +997,17 @@ const ConnReader = struct {
     /// back by whoever drops the bytes.
     buffered: std.atomic.Value(usize) = .init(0),
 
-    /// A stream is finished: free its body and give back its bytes and its
-    /// active-stream slot. Called from either thread.
-    fn release(self: *ConnReader, buffer: []u8) void {
-        _ = self.buffered.fetchSub(buffer.len, .release);
-        self.server.allocator.free(buffer);
+    /// A call is finished: free its body and give back its bytes and its
+    /// stream. Called from either thread.
+    fn release(self: *ConnReader, request: PendingRequest) void {
+        _ = self.buffered.fetchSub(request.buffer.len, .release);
+        self.server.allocator.free(request.buffer);
+        self.streamEnded(request.stream_id);
+    }
+
+    /// Give back the stream's flow-control state and active-stream slot.
+    fn streamEnded(self: *ConnReader, stream_id: u31) void {
+        self.trans.untrackStream(stream_id);
         self.connection.streamEnded();
     }
 
@@ -1011,7 +1028,7 @@ const ConnReader = struct {
     fn endCalls(self: *ConnReader) u31 {
         var end = self.queue.close();
         defer end.dropped.deinit(self.queue.allocator);
-        for (end.dropped.items) |request| self.release(request.buffer);
+        for (end.dropped.items) |request| self.release(request);
         return end.last_taken;
     }
 
@@ -1105,6 +1122,7 @@ const RequestInfo = struct {
     content_length: ?u64 = null,
     is_grpc: bool = false,
     is_head: bool = false,
+    encoding: message_encoding.Encoding = .identity,
 };
 
 /// RFC 7540 §8.1.2 checks for a request's header list. Any failure makes
@@ -1118,6 +1136,7 @@ fn validateRequestHeaders(fields: []const hpack.Field) error{Malformed}!RequestI
     var regular_seen = false;
     var content_type_seen = false;
     var authorization_seen = false;
+    var encoding_seen = false;
     for (fields) |f| {
         // §8.1.2: header field names MUST be lowercase.
         for (f.name) |c| if (c >= 'A' and c <= 'Z') return error.Malformed;
@@ -1159,6 +1178,10 @@ fn validateRequestHeaders(fields: []const hpack.Field) error{Malformed}!RequestI
             if (authorization_seen) return error.Malformed;
             authorization_seen = true;
             info.authorization = f.value;
+        } else if (std.mem.eql(u8, f.name, message_encoding.header_name)) {
+            if (encoding_seen) return error.Malformed;
+            encoding_seen = true;
+            info.encoding = .fromHeader(f.value);
         }
     }
     // §8.1.2.3: :method, :scheme and a non-empty :path are mandatory
@@ -1349,19 +1372,18 @@ fn endsStream(frame: transport.Transport.RawFrame) bool {
 
 /// Reset a stream and forget it; the connection stays.
 fn closeStream(ctx: *ConnReader, state: *ReaderState, sid: u31, code: u32, client_may_send: bool) !void {
-    ctx.trans.writeRstStream(sid, code);
-    ctx.trans.markStreamReset(sid);
+    ctx.trans.resetStream(sid, code);
     dropStream(ctx, state, sid);
     if (client_may_send) try state.rememberClosed(sid);
 }
 
 /// Forget an open stream and give back what it held.
 fn dropStream(ctx: *ConnReader, state: *ReaderState, sid: u31) void {
-    if (state.pending_bodies.remove(sid)) ctx.connection.streamEnded();
+    if (state.pending_bodies.remove(sid)) ctx.streamEnded(sid);
     const kv = state.open.fetchRemove(sid) orelse return;
     var st = kv.value;
     discardBody(ctx, &st);
-    ctx.connection.streamEnded();
+    ctx.streamEnded(sid);
 }
 
 fn discardBody(ctx: *ConnReader, st: *OpenStream) void {
@@ -1604,7 +1626,7 @@ fn handleFrame(
             if (info.is_grpc and self.require_auth) ctx.connection.called.store(true, .release);
 
             var st: OpenStream = .{
-                .req = .{ .stream_id = sid, .buffer = &.{} },
+                .req = .{ .stream_id = sid, .buffer = &.{}, .encoding = info.encoding },
                 .content_length = info.content_length,
                 .opened_ms = connections.nowMs(),
                 .is_grpc = info.is_grpc,
@@ -1614,7 +1636,11 @@ fn handleFrame(
             // not used.
             st.req.method_len = @min(info.path.len, st.req.method_buf.len);
             @memcpy(st.req.method_buf[0..st.req.method_len], info.path[0..st.req.method_len]);
-            try open.put(sid, st);
+            try trans.trackStream(sid);
+            open.put(sid, st) catch |err| {
+                trans.untrackStream(sid);
+                return err;
+            };
             _ = ctx.connection.active_streams.fetchAdd(1, .acq_rel);
             if (end_stream) return finishStream(ctx, state, sid);
             return null;
@@ -1710,7 +1736,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
     if (done.is_grpc and isOneMessage(done.body.items)) {
         errdefer {
             discardBody(ctx, &done);
-            ctx.connection.streamEnded();
+            ctx.streamEnded(sid);
         }
         done.req.buffer = try done.body.toOwnedSlice(ctx.server.allocator);
         ctx.connection.called.store(true, .release);
@@ -1734,7 +1760,7 @@ fn finishStream(ctx: *ConnReader, state: *ReaderState, sid: u31) !?H2Fault {
         flushPendingBodies(ctx, state);
         return null;
     }
-    ctx.connection.streamEnded();
+    ctx.streamEnded(sid);
     return null;
 }
 
@@ -1778,7 +1804,7 @@ fn flushSomeBodies(ctx: *ConnReader, state: *ReaderState) bool {
     }
     for (finished[0..n_finished]) |sid| {
         _ = state.pending_bodies.remove(sid);
-        ctx.connection.streamEnded();
+        ctx.streamEnded(sid);
     }
     return n_finished == finished.len;
 }
@@ -1797,7 +1823,7 @@ fn enqueue(ctx: *ConnReader, request: PendingRequest) void {
         GRPC_STATUS_RESOURCE_EXHAUSTED,
         "server request queue full",
     ) catch {};
-    ctx.release(request.buffer);
+    ctx.release(request);
 }
 
 test "only unexpected accept errors in a row end the accept loop" {

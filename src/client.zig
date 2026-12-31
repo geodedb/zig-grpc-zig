@@ -1,6 +1,7 @@
 const std = @import("std");
 const transport = @import("transport.zig");
 const compression = @import("features/compression.zig");
+const message_encoding = @import("message_encoding.zig");
 const auth = @import("features/auth.zig");
 const streaming = @import("features/streaming.zig");
 const response = @import("client_response.zig");
@@ -41,7 +42,9 @@ pub const GrpcClient = struct {
     /// Most time one call may take, in nanoseconds; then it fails with
     /// `error.DeadlineExceeded`. 0 (default): no limit. The connection cannot
     /// be used for further calls after that. With TLS a limit is
-    /// `error.DeadlineUnsupported`: `TlsIo` can only wait without limit.
+    /// `error.DeadlineUnsupported`: `TlsIo` can only wait without limit. The
+    /// same goes for a request that has to wait for the server's window, unless
+    /// `transport.flow_credit_timeout_ns` is 0.
     call_timeout_ns: u64 = 0,
     /// Most memory the messages of one `streamCall` may take, with 16 bytes
     /// for each on top; then it fails with `error.StreamTooLarge`. A single
@@ -118,22 +121,26 @@ pub const GrpcClient = struct {
         self: *GrpcClient,
         x: *Exchange,
         method_path: []const u8,
-        message: []const u8,
-        metadata: ?*const std.StringHashMapUnmanaged([]const u8),
+        request: *const message_encoding.PackedRequest,
     ) !void {
         if (self.broken) |err| return err;
+        defer if (self.transport.goaway_received and self.broken == null) {
+            self.broken = error.GoAway;
+        };
         if (self.call_timeout_ns > 0 and self.transport.tls_io != null) return error.DeadlineUnsupported;
         if (self.call_timeout_ns > 0)
             self.transport.read_deadline_ns = compat.nanoTimestamp() + self.call_timeout_ns;
         defer self.transport.read_deadline_ns = null;
 
-        // MERGE NOTE (086fc9e): this has to become `writeRequestWithOptions`
-        // with `.reader = .caller`. No other thread reads this connection, so
-        // here nobody takes in the WINDOW_UPDATE that a request larger than
-        // the server's window waits for.
-        self.transport.writeRequestOnStreamWithMetadata(x.sid, message, method_path, metadata) catch |err| switch (err) {
+        self.transport.writeRequestWithOptions(x.sid, request.bytes, method_path, .{
+            .metadata = request.metadata,
+            .compressed = request.compressed,
+            .reader = .caller,
+        }) catch |err| switch (err) {
             // These concern the call only.
             error.FlowControlTimeout,
+            error.DeadlineUnsupported,
+            error.GoAway,
             error.StreamReset,
             error.MethodPathTooLong,
             error.AuthorityTooLong,
@@ -269,15 +276,16 @@ pub const GrpcClient = struct {
     ) !void {
         var creds = try self.credentials();
         defer creds.deinit(self.allocator);
-        const compressed = try self.compression.compress(request, compression_alg);
-        defer self.allocator.free(compressed);
+        var packed_request: message_encoding.PackedRequest = undefined;
+        try packed_request.init(&self.compression, request, compression_alg, creds.metadata());
+        defer packed_request.deinit(self.allocator);
 
         var x = Exchange{
             .sid = try self.transport.nextClientStreamId(),
             .out = out,
         };
         defer x.deinit(self.allocator);
-        try self.exchange(&x, method_path, compressed, creds.metadata());
+        try self.exchange(&x, method_path, &packed_request);
     }
 
     /// Unary RPC: returns the response message, owned by the caller. A status
@@ -318,15 +326,16 @@ pub const GrpcClient = struct {
         defer creds.deinit(self.allocator);
 
         // Compress request
-        const compressed = try self.compression.compress(request, compression_alg);
-        defer self.allocator.free(compressed);
+        var packed_request: message_encoding.PackedRequest = undefined;
+        try packed_request.init(&self.compression, request, compression_alg, creds.metadata());
+        defer packed_request.deinit(self.allocator);
 
         var x = Exchange{
             .sid = try self.transport.nextClientStreamId(),
             .out = null,
         };
         defer x.deinit(self.allocator);
-        try self.exchange(&x, method_path, compressed, creds.metadata());
+        try self.exchange(&x, method_path, &packed_request);
         const result = x.first orelse return transport.TransportError.StreamEndedWithoutMessage;
         x.first = null;
         observability.endClientSpan(__obs_span, 0); // gRPC OK

@@ -88,22 +88,12 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// 4x the initial window.
 const CHUNKS: usize = (4 * WINDOW) / CHUNK_BYTES;
 
-/// Wire size of one `/Big` message: the 5-byte gRPC length-prefix plus the
-/// chunk payload. `reserveSendCredit` is charged this whole amount per
-/// `writeStreamMessage` call, not just the payload.
-const GRPC_FRAME_LEN: usize = 5 + CHUNK_BYTES;
-
 /// SONNY-1568c: the largest number of response bytes a client can EVER
-/// observe without crediting anything back, i.e. the greatest multiple of
-/// `GRPC_FRAME_LEN` that fits inside one advertised window. `WINDOW` itself
-/// overcounts by the framing overhead (16 messages need 16 * 5 = 80 bytes
-/// more than `WINDOW` provides), so a client that waited for `got >=
-/// WINDOW` would hang forever: the server parks on the 16th message and
-/// never sends the remaining 80 bytes. Reading exactly this many bytes
-/// guarantees the server's NEXT `reserveSendCredit` call has strictly less
-/// than `GRPC_FRAME_LEN` remaining and MUST park — deterministically, by
-/// arithmetic, not by a timing race.
-const DELIVERABLE_BEFORE_PARK: usize = (WINDOW / GRPC_FRAME_LEN) * GRPC_FRAME_LEN;
+/// observe without crediting anything back: one advertised window. The server
+/// sends what fits and parks on the rest, so a client that has read this much
+/// knows that the server's next send MUST park — by arithmetic, not by a
+/// timing race.
+const DELIVERABLE_BEFORE_PARK: usize = WINDOW;
 
 const SHORT_TIMEOUT_NS: u64 = 2 * std.time.ns_per_s;
 

@@ -268,7 +268,8 @@ pub const Client = struct {
                 const r = try self.response(f.stream_id);
                 try r.data.appendSlice(self.a, f.payload);
                 if (f.flags & FF.END_STREAM != 0) r.ended = true;
-                if (self.auto_credit and f.payload.len > 0) try self.windowUpdate(0, @intCast(f.payload.len));
+                // The server may have closed after its last answer.
+                if (self.auto_credit and f.payload.len > 0) self.windowUpdate(0, @intCast(f.payload.len)) catch {};
             },
             @intFromEnum(FT.HEADERS) => {
                 const r = try self.response(f.stream_id);
@@ -403,9 +404,16 @@ pub const ScriptedServer = struct {
         try c.readExact(&preface);
         try testing.expectEqualStrings(transport.HTTP2_PREFACE, &preface);
         try c.frame(.SETTINGS, 0, 0, self.options.settings);
-        if (self.options.goaway_in_handshake) try c.frame(.GOAWAY, 0, 0, &(.{0} ** 8));
-        try c.frame(.SETTINGS, 1, 0, "");
+        if (self.options.goaway_in_handshake) {
+            try c.frame(.GOAWAY, 0, 0, &(.{0} ** 8));
+            // The client may have left on reading the GOAWAY.
+            c.frame(.SETTINGS, 1, 0, "") catch {};
+            c.awaitClose() catch {};
+            return;
+        }
         if (self.options.conn_window_increment > 0) try c.windowUpdate(0, self.options.conn_window_increment);
+        // Last, because the client is connected then and may leave.
+        try c.frame(.SETTINGS, 1, 0, "");
         try self.script(&c);
         // Leave the socket open until the client is done with it.
         c.awaitClose() catch {};

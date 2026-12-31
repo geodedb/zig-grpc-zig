@@ -104,19 +104,19 @@ After the 2026-04-26 gap-close pass, four blockers have been retired (auth bypas
 - **Recommended fix:** Layer name validation on `writeRequestHeadersWithMetadata`; recognise `grpc-timeout` and propagate to handler context; auto-base64 `-bin` keys.
 - **Acceptance criteria:** `grpc-timeout: 5S` round-trips and is honored server-side; `-bin` headers base64-encoded; metadata visible to handlers; invalid names rejected client-side.
 
-### GAP-0011: Server hardcodes Algorithm.none; never decompresses gzip
+### GAP-0011: Server never compresses responses
 
 - **Issue:** <https://gitlab.com/devnw/zig/grpc-zig/-/issues/12>
 - **Category:** Correctness
 - **Severity:** High
 - **Requirement source:** gRPC spec for `grpc-encoding` / `grpc-accept-encoding`.
 - **Current state (evidence):**
-  - `src/server.zig` -- `compression_alg = .none` hard-coded.
-  - `grep -rn 'grpc-encoding\|grpc-accept-encoding' src/` -- advertised, never honored.
-- **Why this is a gap:** Server ignores wire-stated encoding.
-- **Impact/Risk:** Cross-stack clients defaulting to gzip will deliver corrupted bodies.
-- **Recommended fix:** Parse `grpc-encoding` from inbound HEADERS; decompress before handler dispatch; compress response per `grpc-accept-encoding`; set `grpc-encoding` response header.
-- **Acceptance criteria:** Gzip request decompressed; gzip response emitted when supported; unsupported encoding returns UNIMPLEMENTED.
+  - Requests are done: the clients mark compressed messages and name the `grpc-encoding`; the server unpacks gzip and deflate before the handler, within `max_recv_message_bytes`, and answers other encodings with UNIMPLEMENTED (`src/message_encoding.zig`).
+  - The clients unpack compressed responses, but the server ignores `grpc-accept-encoding` and sends all of them uncompressed.
+- **Why this is a gap:** Large responses take more bandwidth than the client asked for.
+- **Impact/Risk:** Bandwidth only; uncompressed responses are always allowed.
+- **Recommended fix:** Compress responses per `grpc-accept-encoding`; set the `grpc-encoding` response header. Send `grpc-accept-encoding` with UNIMPLEMENTED.
+- **Acceptance criteria:** Gzip response emitted when the client accepts it.
 
 ### GAP-0012: Cross-stack interop matrix only Go x Zig
 
