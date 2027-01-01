@@ -403,7 +403,7 @@ test-source-package:
 # Exercise OS entropy natively: cross-compilation cannot detect a wrong syscall.
 test-portable-entropy-macos:
   stage: test
-  tags: [container-build, linux, amd64]
+  tags: [dedicated, macos, arm]
   timeout: 10m
   interruptible: true
   needs: []
