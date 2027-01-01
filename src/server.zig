@@ -1606,7 +1606,15 @@ fn handleFrame(
             if (stripped.priority) |p| {
                 if (priorityDependency(p) == sid) return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             }
-            if (list_too_large) return streamFault(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
+            if (list_too_large) {
+                // Answered rather than reset (RFC 9113 §10.5.1). It still
+                // counts against the reset budget.
+                if (state.resets.exceeds(compat.nanoTimestamp()))
+                    return connFault(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM);
+                ctx.trans.writeHeaderListTooLarge(sid) catch {};
+                if (!end_stream) try closeStream(ctx, state, sid, transport.HTTP2_ERROR_NO_ERROR, true);
+                return null;
+            }
             const info = validateRequestHeaders(fields.items) catch
                 return streamFault(transport.HTTP2_ERROR_PROTOCOL_ERROR);
             // §5.1.2: enforce the SETTINGS_MAX_CONCURRENT_STREAMS we advertise.

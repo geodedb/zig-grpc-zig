@@ -212,7 +212,7 @@ test "a refused call is reset and its remaining frames are ignored" {
     try testing.expectEqualStrings("/A|one", (try c.await(3)).message());
 }
 
-test "a header list past the advertised size resets the stream only" {
+test "a header list past the advertised size is refused on its stream only" {
     var ts = try TestServer.start(try describeServer());
     defer ts.deinit();
     var c = try Client.connect(ts.server.server.socket.address);
@@ -229,7 +229,7 @@ test "a header list past the advertised size resets the stream only" {
     // The last field enters the table although the list is refused.
     try block.appendSlice(c.a, &(.{ 0x44, 0x02 } ++ "/B".*));
     try c.frame(.HEADERS, support.FF.END_HEADERS, 1, block.items);
-    try testing.expectEqual(transport.HTTP2_ERROR_ENHANCE_YOUR_CALM, try c.awaitReset(1));
+    try testing.expectEqualStrings("431", &(try c.await(1)).http_status);
 
     block.clearRetainingCapacity();
     try support.appendField(c.a, &block, ":method", "POST");

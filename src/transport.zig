@@ -2890,6 +2890,20 @@ pub const Transport = struct {
         try self.writeFrameLocked(.HEADERS, flags, stream_id, &headers);
     }
 
+    /// The whole `431 Request Header Fields Too Large` answer to a request
+    /// whose header list is past `ADVERTISED_MAX_HEADER_LIST_SIZE`.
+    pub fn writeHeaderListTooLarge(self: *Transport, stream_id: u31) !void {
+        if (self.isPeerGone()) return;
+        // :status 431 (literal without indexing, indexed name 8).
+        const headers = [_]u8{ 0x08, 0x03 } ++ "431".*;
+        const flags: u8 = http2.frame.FrameFlags.END_HEADERS | http2.frame.FrameFlags.END_STREAM;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        const answering = self.answering_sid;
+        defer self.answering_sid = answering;
+        try self.writeFrameLocked(.HEADERS, flags, stream_id, &headers);
+    }
+
     /// Reserve up to `n` bytes of send credit WITHOUT waiting: returns the
     /// amount reserved, 0 when the window is exhausted or the stream/peer is
     /// gone. For the server reader, which must never park on credit.
