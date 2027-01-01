@@ -4,8 +4,8 @@
     .fingerprint = 0xbcaa61f2a4ef59ec,
     .dependencies = .{
         .zlib = .{
-            .url = "https://github.com/madler/zlib/archive/refs/tags/v1.3.2.tar.gz",
-            .hash = "N-V-__8AAI4ANwDM8MWhHTUFLKfvLE_n2NQk6mh0sFDzhTqO",
+            .url = "https://github.com/madler/zlib/archive/refs/tags/v1.4.tar.gz",
+            .hash = "N-V-__8AADeSNwCAtCXEaVDOpYKVEwzI_t4kH_e8MqWuSIdE",
         },
         // FIPS-140-3 backend. Resolved ONLY under -Dfips=true (lazy).
         // SONNY-1852: pinned to the published fips via git+https so
