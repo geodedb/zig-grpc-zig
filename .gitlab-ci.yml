@@ -109,13 +109,13 @@ include:
   # build.zig defines `check` but not a top-level `build` step.
   - component: gitlab.devnw.com/platform/ci-catalog/zig-build-macos@v1.58.0
     inputs:
-      tags: [container-build, linux, amd64]
+      tags: [dedicated, macos, arm]
       zig_version: "0.16.0"
       build_step: "check"
       build_options: ""
   - component: gitlab.devnw.com/platform/ci-catalog/zig-test-macos@v1.58.0
     inputs:
-      tags: [container-build, linux, amd64]
+      tags: [dedicated, macos, arm]
       zig_version: "0.16.0"
       job_suffix: "-unit"
       test_step: "test"
