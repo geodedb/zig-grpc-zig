@@ -12,12 +12,12 @@
         // `-Dfips=true` and CI resolve it from the registry instead of a
         // machine-specific build-root-relative `.path` (which only existed on
         // the author's disk and broke every other checkout). Pinned by
-        // tag AND exact commit (fips v0.1.2, #2db29e0a) so a re-cut tag can't
+        // tag AND exact commit (fips v0.1.5, #e7c5aa4c) so a re-cut tag can't
         // silently change the content hash (the v0.1.1 tag was re-cut once,
         // #4041d9cf -> #8b006e08). Keep in lockstep with the spine's fips pin.
         .fips = .{
-            .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.4#b28d7f1d4ea0f0cb7e00d5bdbf3e4c788b1e02fd",
-            .hash = "fips-0.1.4-1wf3nXbXCgB1B18pFjHT6l3wK5O09--Ig9DGon7IpzyD",
+            .url = "git+https://gitlab.com/devnw/zig/fips.git?ref=v0.1.5#e7c5aa4c92d1337d98be90e0a49cf233e75d2c62",
+            .hash = "fips-0.1.5-1wf3nRWLCwDWShZ5fZ5_sx88FgGnyp1fEwCsBvueUbze",
             .lazy = true,
         },
     },
